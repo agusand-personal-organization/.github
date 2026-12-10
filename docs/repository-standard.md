@@ -253,3 +253,6 @@ Copy into the pull request that adopts or changes the standard:
 - [ ] 9. Tests isolate `HOME`/`USERPROFILE` and set `GIT_CEILING_DIRECTORIES`.
 - [ ] 10. One pull request for the session; each commit is a complete unit of at most ~400 authored lines; fixes are new commits.
 ```
+
+Rules 1-8 can be checked for every repository of the organization at once with the local command
+[`node scripts/check-standard.ts`](../README.md#check-compliance); its output names private repositories, so do not paste it publicly.

@@ -43,6 +43,22 @@ groups would collide and cancel each other.
 
 Add `.gitattributes` with `* text=auto eol=lf` (rule 7); a workflow cannot do that for the repository.
 
+## Check compliance
+
+```bash
+node scripts/check-standard.ts [--org NAME] [--json]   # Node 24, default org agusand-personal-organization
+node --test "scripts/**/*.test.ts"                     # the command's tests, no network (quoted: Node expands the glob)
+```
+
+A local command, never a workflow of this repository. It uses your own `gh` authentication (`gh auth login`) to read every
+non-archived repository of the organization (its workflows, `.gitattributes`, `package.json` and the `CI_RUNNERS` variable) and prints,
+per repository and rule of the [standard](docs/repository-standard.md), `ok`, `deviation` with the file and the exact point, `n/a`
+(for example no CI workflow and no tests) or `manual` (rules 9 and 10). A rule exception written next to the deviation still shows as a
+deviation; judge it by its comment. `--json` prints the same report in a stable machine-readable form. Exit code: 0 when every
+repository complies, 1 when any deviates, 2 on a usage or `gh` error.
+
+**The report names private repositories: do not paste its output publicly (issues, pull requests, gists) and never commit it.**
+
 ## Inputs
 
 | Input | Type | Default | Meaning |
