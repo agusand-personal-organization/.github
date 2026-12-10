@@ -1,0 +1,255 @@
+# Repository standard for agusand-personal-organization
+
+Every repository in `agusand-personal-organization` follows the ten rules below. The result: CI runs the same way on Ubuntu and Windows,
+one variable chooses GitHub-hosted or self-hosted runners, runs do not pile up or hang, and every pull request can be reviewed one commit
+at a time.
+
+## Quick path
+
+1. Call the [shared workflow](../README.md#use-the-shared-workflow) from `.github/workflows/ci.yml`. It covers rules 1, 2, 4, 6 and 8;
+   the caller adds rules 3 and 5. A repository that cannot use it copies the [reference workflow](#reference-workflow) instead.
+2. Add `.gitattributes` with `* text=auto eol=lf` ([rule 7](#7-line-endings-are-lf-everywhere)).
+3. Set the runner variable: `gh variable set CI_RUNNERS -R agusand-personal-organization/<repo> --body self-hosted`.
+4. Go through the [compliance checklist](#compliance-checklist) and copy it into the pull request that adopts the standard.
+
+## Scope
+
+| Applies to | Detail |
+|------------|--------|
+| Repositories | Every repository of `agusand-personal-organization` that contains code. |
+| Data-only repositories | Rules 7 and 10 apply. Rules 1-6, 8 and 9 apply once the repository has a CI workflow or tests. |
+| Exceptions | Allowed when the reason is written next to the deviation (a YAML comment or a line in the repository README). |
+
+## The standard
+
+| # | Rule | Reason |
+|---|------|--------|
+| 1 | CI runs on Ubuntu and Windows, Node 24 | Developers and runners use both systems; path, shell and line-ending bugs only show on one of them. |
+| 2 | The `CI_RUNNERS` variable chooses the runners | One switch moves a repository between GitHub-hosted and self-hosted runners without editing the workflow. |
+| 3 | `concurrency` cancels superseded pull request runs only | A new push makes the previous run of the same pull request useless; it should not hold a runner. Other runs get their own group, so no merged commit loses its result. |
+| 4 | Every job has `timeout-minutes` (30 unless justified) | A hung step must not hold a runner for the 6-hour default. |
+| 5 | `push` only on `main`, plus `pull_request` | A push to a pull request branch would otherwise run CI twice for the same commit. |
+| 6 | No Actions npm cache on self-hosted runners | The runner's `~/.npm` is shared and persistent; saving and restoring it through the Actions cache moves gigabytes and adds minutes to every run. |
+| 7 | `.gitattributes` forces LF | Windows runners check out with `core.autocrlf=true`, which breaks byte comparisons, formatters and generated files. |
+| 8 | `NPM_CONFIG_SCRIPT_SHELL: bash` when scripts use POSIX syntax | On Windows npm runs package scripts through `cmd.exe`, which does not understand POSIX shell syntax. |
+| 9 | Tests never touch the real home or an enclosing repository | A test must not change the developer's or runner's configuration, nor depend on it. |
+| 10 | One pull request per session, reviewable commits | A reviewer can read and verify each commit alone. |
+
+### 1. CI runs on Ubuntu and Windows
+
+```yaml
+strategy:
+  fail-fast: false
+  matrix:
+    os: [ubuntu-latest, windows-latest]
+steps:
+  - uses: actions/setup-node@v7
+    with:
+      node-version: 24
+```
+
+`fail-fast: false` keeps the other system running when one fails, so one run shows both results. Pinned images (`ubuntu-24.04`,
+`windows-2025`) also comply.
+
+### 2. Runner selection with `CI_RUNNERS`
+
+```yaml
+# Self-hosted runners when the CI_RUNNERS repository variable is 'self-hosted'; GitHub-hosted otherwise.
+runs-on: ${{ fromJSON(vars.CI_RUNNERS == 'self-hosted' && matrix.selfHosted || format('["{0}"]', matrix.os)) }}
+strategy:
+  matrix:
+    os: [ubuntu-latest, windows-latest]
+    include:
+      - os: ubuntu-latest
+        selfHosted: '["self-hosted","Linux","X64"]'
+      - os: windows-latest
+        selfHosted: '["self-hosted","Windows","X64"]'
+```
+
+Switch a repository:
+
+```bash
+gh variable set CI_RUNNERS -R agusand-personal-organization/<repo> --body self-hosted    # self-hosted runners
+gh variable set CI_RUNNERS -R agusand-personal-organization/<repo> --body github-hosted  # GitHub-hosted runners
+```
+
+Any value other than `self-hosted`, or no variable at all, selects GitHub-hosted runners. A public repository keeps GitHub-hosted runners
+unless self-hosted runners are not available to pull requests from forks.
+
+### 3. `concurrency`
+
+```yaml
+# A new push to a pull request cancels that pull request's run still in progress; every other run (main, schedule, manual) is independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+
+Only pull request runs share a group, so only they are cancelled. Every other run (push to `main`, schedule, manual dispatch) gets its own
+group from `github.run_id`: GitHub keeps at most one pending run per group and a newer one cancels it, so a shared `main` group could drop
+the run of a merged commit.
+
+### 4. Job timeout
+
+```yaml
+jobs:
+  verify:
+    # A hung step (for example a network stall on a self-hosted runner) must not hold the runner for hours.
+    timeout-minutes: 30
+```
+
+A value above 30 needs a comment with the measured duration that justifies it.
+
+### 5. Triggers
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+```
+
+`workflow_dispatch` and `schedule` may be added. A `push` trigger for other branches is allowed only in a separate, manual-purpose workflow
+(for example a stress run).
+
+### 6. No Actions npm cache on self-hosted runners
+
+```yaml
+- uses: actions/setup-node@v7
+  with:
+    node-version: 24
+    # Self-hosted runners keep ~/.npm between runs; the Actions cache would move gigabytes for nothing.
+    cache: ${{ vars.CI_RUNNERS != 'self-hosted' && 'npm' || '' }}
+    package-manager-cache: ${{ vars.CI_RUNNERS != 'self-hosted' }}
+```
+
+`package-manager-cache` matters too: `setup-node` v5 and later turn the npm cache on automatically when `package.json` declares
+`packageManager`. A workflow that configures no cache complies as long as no `package.json` declares `packageManager`.
+
+### 7. Line endings are LF everywhere
+
+`.gitattributes` at the repository root:
+
+```gitattributes
+# Windows runners check out with core.autocrlf=true; keep every text file LF on every platform.
+* text=auto eol=lf
+```
+
+Path-specific rules (for example `*.png binary`) may follow the first line.
+
+### 8. POSIX shell for package scripts
+
+```yaml
+jobs:
+  verify:
+    env:
+      # npm runs package scripts through cmd.exe on Windows; the scripts need a POSIX shell (Git Bash on Windows).
+      NPM_CONFIG_SCRIPT_SHELL: bash
+```
+
+Only needed when a `package.json` script uses POSIX syntax (`&&` chains with `export`, `$VAR`, `rm -rf`, globs, and so on). The shared
+workflow always sets it.
+
+### 9. Tests stay out of the real home and enclosing repositories
+
+Each test that runs a CLI, Git or the product under test:
+
+| Isolate | How |
+|---------|-----|
+| User home | A fresh temporary directory (`mkdtemp`) passed as `HOME` and `USERPROFILE` (Windows reads `USERPROFILE`). |
+| Enclosing repository | `GIT_CEILING_DIRECTORIES` set to the parent of the test's temporary directory, so Git never finds the repository the tests run from. |
+| Cleanup | The test removes its temporary directories in teardown. |
+
+```ts
+const home = await mkdtemp(join(tmpdir(), 'test-home-'));
+const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CEILING_DIRECTORIES: dirname(home) };
+```
+
+### 10. Delivery: one pull request per session, reviewable commits
+
+| Rule | Detail |
+|------|--------|
+| One pull request per session | A working session delivers one pull request. Genuinely separate work goes to a stacked pull request, not into the same one. |
+| Each commit is a complete unit | Code, its tests and its docs land in the same commit. |
+| At most ~400 authored lines per commit | Generated files and lockfiles do not count. A larger unit is split along a real boundary, never by compressing code. |
+| Fixes are new commits | Review findings are answered with new commits; history the reviewer already read is not rewritten. |
+| Push once at the end when possible | Every push starts CI; one push per session saves runner time. |
+
+## Reference workflow
+
+For a repository that cannot use the shared workflow (for example it needs a secret, a private dependency checkout or extra actions),
+`.github/workflows/ci.yml` written in the repository itself. It satisfies rules 1-6 and 8. Replace the steps after `npm ci` with the
+repository's own checks and add the extra steps where they belong.
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels that pull request's run still in progress; every other run (main, schedule, manual) is independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Node 24 / ${{ matrix.os }}
+    # Self-hosted runners when the CI_RUNNERS repository variable is 'self-hosted'; GitHub-hosted otherwise.
+    runs-on: ${{ fromJSON(vars.CI_RUNNERS == 'self-hosted' && matrix.selfHosted || format('["{0}"]', matrix.os)) }}
+    env:
+      # npm runs package scripts through cmd.exe on Windows; the scripts need a POSIX shell (Git Bash on Windows).
+      # Remove when no package script uses POSIX shell syntax.
+      NPM_CONFIG_SCRIPT_SHELL: bash
+    # A hung step (for example a network stall on a self-hosted runner) must not hold the runner for hours.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            selfHosted: '["self-hosted","Linux","X64"]'
+          - os: windows-latest
+            selfHosted: '["self-hosted","Windows","X64"]'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          # Self-hosted runners keep ~/.npm between runs; the Actions cache would move gigabytes for nothing.
+          cache: ${{ vars.CI_RUNNERS != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ vars.CI_RUNNERS != 'self-hosted' }}
+      - run: npm ci
+      # Project checks: keep the ones the repository has, in this order.
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Test
+        run: npm test
+```
+
+## Compliance checklist
+
+Copy into the pull request that adopts or changes the standard:
+
+```markdown
+- [ ] 1. CI matrix runs on Ubuntu and Windows with Node 24 (`fail-fast: false`), through the shared workflow or the reference workflow.
+- [ ] 2. `runs-on` uses `CI_RUNNERS` with self-hosted labels for each OS; the repository variable is set.
+- [ ] 3. `concurrency` group per workflow and pull request, cancelling only pull request runs; every other run uses `github.run_id`.
+- [ ] 4. Every job has `timeout-minutes` (30, or a comment justifying more).
+- [ ] 5. `push` runs only on `main`; `pull_request` covers branches.
+- [ ] 6. `setup-node` disables `cache` and `package-manager-cache` when `CI_RUNNERS` is `self-hosted`.
+- [ ] 7. `.gitattributes` starts with `* text=auto eol=lf`.
+- [ ] 8. `NPM_CONFIG_SCRIPT_SHELL: bash` is set if any package script uses POSIX shell syntax.
+- [ ] 9. Tests isolate `HOME`/`USERPROFILE` and set `GIT_CEILING_DIRECTORIES`.
+- [ ] 10. One pull request for the session; each commit is a complete unit of at most ~400 authored lines; fixes are new commits.
+```

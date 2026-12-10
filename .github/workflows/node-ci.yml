@@ -1,0 +1,80 @@
+# Reusable Node CI of the repository standard (docs/repository-standard.md).
+# Covers rules 1 (Ubuntu + Windows, Node 24), 2 (CI_RUNNERS), 4 (job timeout), 6 (no Actions npm cache on
+# self-hosted runners) and 8 (POSIX shell for package scripts). The caller keeps its triggers (rule 5) and
+# its concurrency (rule 3): both belong to the caller's run.
+#
+# Security: this repository is public and the organization has self-hosted runners. It must never contain a
+# workflow triggered by anything other than workflow_call, so no fork pull request can reach a self-hosted runner.
+name: Node CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version passed to actions/setup-node.
+        type: string
+        default: '24'
+      os:
+        description: JSON array of GitHub-hosted runner images; one job per entry.
+        type: string
+        default: '["ubuntu-latest","windows-latest"]'
+      install:
+        description: Install command, run with bash after setup-node.
+        type: string
+        default: npm ci
+      run:
+        description: Verification commands (multi-line allowed), run with bash after the install; the first failing command fails the job.
+        type: string
+        required: true
+      timeout-minutes:
+        description: Job timeout; more than 30 needs a justification in the caller.
+        type: number
+        default: 30
+      self-hosted-linux:
+        description: JSON array of runner labels used for non-Windows entries of os when CI_RUNNERS is self-hosted.
+        type: string
+        default: '["self-hosted","Linux","X64"]'
+      self-hosted-windows:
+        description: JSON array of runner labels used for Windows entries of os when CI_RUNNERS is self-hosted.
+        type: string
+        default: '["self-hosted","Windows","X64"]'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Node ${{ inputs.node-version }} / ${{ matrix.os }}
+    # vars resolves to the caller repository's variables. Self-hosted runners when CI_RUNNERS is 'self-hosted'
+    # (Windows labels for os entries starting with 'windows', Linux labels otherwise); GitHub-hosted otherwise.
+    runs-on: ${{ fromJSON(vars.CI_RUNNERS == 'self-hosted' && (startsWith(matrix.os, 'windows') && inputs.self-hosted-windows || inputs.self-hosted-linux) || format('["{0}"]', matrix.os)) }}
+    env:
+      # npm runs package scripts through cmd.exe on Windows; the scripts need a POSIX shell (Git Bash on Windows).
+      NPM_CONFIG_SCRIPT_SHELL: bash
+    # A hung step (for example a network stall on a self-hosted runner) must not hold the runner for hours.
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          # Self-hosted runners keep ~/.npm between runs; the Actions cache would move gigabytes for nothing.
+          cache: ${{ vars.CI_RUNNERS != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ vars.CI_RUNNERS != 'self-hosted' }}
+      # Commands are passed through env and evaluated by bash, never interpolated into the script text.
+      - name: Install
+        shell: bash
+        env:
+          CI_INSTALL: ${{ inputs.install }}
+        run: eval "$CI_INSTALL"
+      - name: Verify
+        shell: bash
+        env:
+          CI_RUN: ${{ inputs.run }}
+        run: eval "$CI_RUN"

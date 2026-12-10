@@ -1,2 +1,90 @@
 # .github
-Shared CI workflow and repository standard of agusand-personal-organization
+
+Shared CI workflow and repository standard of `agusand-personal-organization`.
+
+- [`.github/workflows/node-ci.yml`](.github/workflows/node-ci.yml): a reusable workflow that runs a Node project's checks on Ubuntu and
+  Windows and picks GitHub-hosted or self-hosted runners from the caller's `CI_RUNNERS` variable.
+- [`docs/repository-standard.md`](docs/repository-standard.md): the ten rules every repository follows, with reasons, snippets and a
+  compliance checklist.
+
+## Use the shared workflow
+
+`.github/workflows/ci.yml` in the calling repository:
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels that pull request's run still in progress; every other run (main, schedule, manual) is independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    uses: agusand-personal-organization/.github/.github/workflows/node-ci.yml@main
+    with:
+      run: |
+        npm run typecheck
+        npm run lint
+        npm test
+```
+
+Triggers (rule 5) and `concurrency` (rule 3) stay in the caller because they belong to the caller's run. Do not add a `concurrency`
+block that reuses `${{ github.workflow }}` inside a called workflow: a called workflow sees its caller's name there, so the two
+groups would collide and cancel each other.
+
+Add `.gitattributes` with `* text=auto eol=lf` (rule 7); a workflow cannot do that for the repository.
+
+## Inputs
+
+| Input | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `run` | string | required | Verification commands, one per line, run with bash after the install. The first failing command fails the job. |
+| `node-version` | string | `'24'` | Node.js version for `actions/setup-node`. |
+| `os` | string (JSON array) | `'["ubuntu-latest","windows-latest"]'` | GitHub-hosted images; one job per entry, `fail-fast: false`. |
+| `install` | string | `npm ci` | Install command, run with bash. |
+| `timeout-minutes` | number | `30` | Job timeout. More than 30 needs a comment in the caller with the measured duration that justifies it. |
+| `self-hosted-linux` | string (JSON array) | `'["self-hosted","Linux","X64"]'` | Runner labels for `os` entries that do not start with `windows`, used when `CI_RUNNERS` is `self-hosted`. |
+| `self-hosted-windows` | string (JSON array) | `'["self-hosted","Windows","X64"]'` | Runner labels for `os` entries that start with `windows`, used when `CI_RUNNERS` is `self-hosted`. |
+
+There is no runner input: `vars` in a called workflow resolves to the caller repository's variables, so the workflow reads
+`CI_RUNNERS` itself.
+
+## Switch runners
+
+```bash
+gh variable set CI_RUNNERS -R agusand-personal-organization/<repo> --body self-hosted    # self-hosted runners
+gh variable set CI_RUNNERS -R agusand-personal-organization/<repo> --body github-hosted  # GitHub-hosted runners
+```
+
+Any value other than `self-hosted`, or no variable at all, selects GitHub-hosted runners. On self-hosted runners the workflow also turns
+off the Actions npm cache (rule 6).
+
+## Security rule
+
+This repository is public and the organization has self-hosted runners. **No workflow in this repository may be triggered by anything
+other than `workflow_call`**: no `push`, `pull_request`, `pull_request_target`, `schedule`, `workflow_dispatch` or any other event. A pull
+request from a fork must never be able to run code on a self-hosted runner. Changes to this repository are checked by reading the
+workflow and by a calling repository's run, not by CI here.
+
+The same concern applies to a public calling repository: keep its `CI_RUNNERS` unset (GitHub-hosted) unless self-hosted runners are
+not available to that repository's pull requests from forks.
+
+## What the shared workflow does not cover
+
+| Need | How the caller handles it |
+|------|---------------------------|
+| A build or setup command between install and checks | Put it first in `run` (for example `npm run build` on its own line), or replace `install` (for example `npm ci && npm run build`). |
+| Checking out a private dependency, or any step that needs a secret or another action | The shared workflow takes no secrets and has a fixed list of steps. Write the job in the repository itself from the [reference workflow](docs/repository-standard.md#reference-workflow), keeping rules 1-6 and 8, and add the steps there. |
+| Package managers other than npm | Same as above: the cache settings and default install assume npm. |
+| `.gitattributes`, test isolation, delivery (rules 7, 9, 10) | Done in the repository and its pull requests; see the [standard](docs/repository-standard.md). |
+
+The workflow is referenced by `@main`, so callers receive its changes on their next run. Keep changes to its inputs backward compatible.
