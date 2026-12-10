@@ -18,7 +18,7 @@ at a time.
 |------------|--------|
 | Repositories | Every repository of `agusand-personal-organization` that contains code. |
 | Data-only repositories | Rules 7 and 10 apply. Rules 1-6, 8 and 9 apply once the repository has a CI workflow or tests. |
-| Exceptions | Allowed when the reason is written next to the deviation (a YAML comment or a line in the repository README). |
+| Exceptions | Allowed when the reason is written next to the deviation (a YAML comment or a line in the repository README). A whole workflow file excepted from rules 1-6 or 8 carries a [`standard-exception` marker](#exception-marker). |
 
 ## The standard
 
@@ -111,6 +111,26 @@ on:
 
 `workflow_dispatch` and `schedule` may be added. A `push` trigger for other branches is allowed only in a separate, manual-purpose workflow
 (for example a stress run).
+
+#### Exception marker
+
+A manual-purpose workflow that deviates on purpose (for example a stress run that is never cancelled and needs a long timeout) says so
+in its first lines:
+
+```yaml
+# standard-exception: 3, 4, 5 -- Manual stress run: started by hand or by a push to the stress branch, never cancelled; measured 95 minutes.
+name: Stress
+```
+
+| Part | Requirement |
+|------|-------------|
+| Place | A comment line starting at column 0 with exactly `# standard-exception:`, in the comment block before the first YAML line. Several markers may follow each other. |
+| Rule ids | Comma-separated ids of the rules checked per workflow file: 1-6 and 8. Rules 7, 9 and 10 apply to the whole repository and cannot be excepted here. |
+| Reason | Required, after `--`: why the workflow deviates (and, for rule 4, the measured duration). |
+
+The exception covers only the listed rules and only that file; the same rules still apply to every other workflow. `check-standard`
+reports the excepted points with status `exception` and the reason, and the repository still complies. A marker without a reason,
+with an unknown rule id or with a repository-wide rule excepts nothing and is itself reported as a deviation.
 
 ### 6. No Actions npm cache on self-hosted runners
 

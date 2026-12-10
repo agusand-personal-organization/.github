@@ -52,10 +52,22 @@ node --test "scripts/**/*.test.ts"                     # the command's tests, no
 
 A local command, never a workflow of this repository. It uses your own `gh` authentication (`gh auth login`) to read every
 non-archived repository of the organization (its workflows, `.gitattributes`, `package.json` and the `CI_RUNNERS` variable) and prints,
-per repository and rule of the [standard](docs/repository-standard.md), `ok`, `deviation` with the file and the exact point, `n/a`
-(for example no CI workflow and no tests) or `manual` (rules 9 and 10). A rule exception written next to the deviation still shows as a
-deviation; judge it by its comment. `--json` prints the same report in a stable machine-readable form. Exit code: 0 when every
-repository complies, 1 when any deviates, 2 on a usage or `gh` error.
+per repository and rule of the [standard](docs/repository-standard.md), `ok`, `deviation` with the file and the exact point,
+`exception`, `n/a` (for example no CI workflow and no tests) or `manual` (rules 9 and 10).
+
+A workflow file excepted from some of rules 1-6 and 8 carries an
+[exception marker](docs/repository-standard.md#exception-marker) in its first lines:
+
+```yaml
+# standard-exception: 3, 4, 5 -- Manual stress run: started by hand or by a push to the stress branch, never cancelled; measured 95 minutes.
+```
+
+Its points for the listed rules show as `exception` with the reason, and a repository whose only findings are exceptions complies.
+The marker covers only that file and those rules; a marker without a reason, with an unknown rule id or with rule 7, 9 or 10 excepts
+nothing and is a deviation itself. Any other exception written next to a deviation still shows as a deviation; judge it by its comment.
+
+`--json` prints the same report in a stable machine-readable form (`version: 1`; each rule also lists `exceptions`, as
+`{ point, reason }`). Exit code: 0 when every repository complies, 1 when any deviates, 2 on a usage or `gh` error.
 
 **The report names private repositories: do not paste its output publicly (issues, pull requests, gists) and never commit it.**
 
