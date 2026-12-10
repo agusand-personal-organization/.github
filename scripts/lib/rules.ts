@@ -3,8 +3,10 @@
 
 import { parseYaml, YamlError, type Yaml, type YamlMap } from './yaml.ts';
 
-export type Status = 'ok' | 'deviation' | 'n/a' | 'manual';
-export interface RuleResult { id: number; title: string; status: Status; points: string[] }
+export type Status = 'ok' | 'deviation' | 'exception' | 'n/a' | 'manual';
+/** A deviation excused by a standard-exception marker in the workflow file it was found in. */
+export interface RuleException { point: string; reason: string }
+export interface RuleResult { id: number; title: string; status: Status; points: string[]; exceptions: RuleException[] }
 export interface RepoReport { repo: string; visibility: string; compliant: boolean; rules: RuleResult[] }
 export interface WorkflowFile { path: string; content: string }
 export interface RepoInput {
@@ -38,6 +40,10 @@ const MANUAL: ReadonlyMap<number, string> = new Map([
 ]);
 
 const CI_RULES = [1, 2, 3, 5, 6, 8] as const;
+/** Rules a standard-exception marker may name: the ones evaluated per workflow file. */
+const WORKFLOW_RULES: readonly number[] = [...CI_RULES, 4].sort((a, b) => a - b);
+const MARKER = /^# standard-exception:(.*)$/;
+const MARKER_SYNTAX = '"# standard-exception: <rule ids> -- <reason>"';
 export const STANDARD_GROUP = "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}";
 export const STANDARD_CANCEL = "${{ github.event_name == 'pull_request' }}";
 const NPM_DEFAULT_TEST = 'echo "Error: no test specified" && exit 1';
@@ -113,11 +119,65 @@ interface Workflow { file: string; doc: YamlMap; comments: Map<string, string>; 
 
 class Findings {
   readonly deviations = new Map<number, string[]>();
+  readonly excepted = new Map<number, RuleException[]>();
   readonly notApplicable = new Map<number, string>();
+  /** Valid standard-exception markers: workflow file path -> rule id -> reason. */
+  readonly exceptions = new Map<string, Map<number, string>>();
+  /** Records a deviation, or an exception when the point lies in a workflow file whose marker names the rule. */
   add(rule: number, point: string): void {
+    for (const [file, rules] of this.exceptions) {
+      const reason = rules.get(rule);
+      const inFile = point.startsWith(file) && (point[file.length] === ':' || point[file.length] === ' ');
+      if (reason === undefined || !inFile) continue;
+      const list = this.excepted.get(rule) ?? [];
+      if (!list.some((e) => e.point === point)) list.push({ point, reason });
+      this.excepted.set(rule, list);
+      return;
+    }
+    this.deviate(rule, point);
+  }
+  /** Records a deviation no marker can except. */
+  deviate(rule: number, point: string): void {
     const list = this.deviations.get(rule) ?? [];
     if (!list.includes(point)) list.push(point);
     this.deviations.set(rule, list);
+  }
+}
+
+/**
+ * Reads the standard-exception markers of a workflow file: lines `# standard-exception: <rule ids> -- <reason>` at column 0 in the
+ * comment block before the first YAML line. A valid marker registers its rules for this file; an invalid one excepts nothing and is a
+ * deviation under the rules it names (every workflow rule when it names none).
+ */
+function readMarkers(f: Findings, file: string, content: string): void {
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed !== '' && !trimmed.startsWith('#')) break;
+    const body = MARKER.exec(line)?.[1];
+    if (body === undefined) continue;
+    const separator = body.indexOf('--');
+    const reason = separator < 0 ? '' : body.slice(separator + 2).trim();
+    const ids = (separator < 0 ? body : body.slice(0, separator)).split(',').map((s) => s.trim()).filter((s) => s !== '');
+    const isRule = (s: string): boolean => RULES.some((r) => String(r.id) === s);
+    const known = ids.filter(isRule).map(Number);
+    const unknown = ids.filter((s) => !isRule(s));
+    const repositoryWide = known.filter((id) => !WORKFLOW_RULES.includes(id));
+    const problems: string[] = [];
+    if (ids.length === 0) problems.push(`no rule ids; expected ${MARKER_SYNTAX}`);
+    if (reason === '') problems.push(`no reason; expected ${MARKER_SYNTAX}`);
+    if (unknown.length > 0) problems.push(`unknown rule id ${unknown.join(', ')}`);
+    if (repositoryWide.length > 0) {
+      problems.push(`rule${repositoryWide.length > 1 ? 's' : ''} ${repositoryWide.join(', ')} ${repositoryWide.length > 1 ? 'are' : 'is'} repository-wide; `
+        + `only rules 1-6 and 8 can be excepted in a workflow`);
+    }
+    if (problems.length > 0) {
+      const point = `${file}: invalid standard-exception marker (${problems.join('; ')}); it excepts nothing`;
+      for (const id of known.length > 0 ? known : WORKFLOW_RULES) f.deviate(id, point);
+      continue;
+    }
+    const rules = f.exceptions.get(file) ?? new Map<number, string>();
+    for (const id of known) if (!rules.has(id)) rules.set(id, reason);
+    f.exceptions.set(file, rules);
   }
 }
 
@@ -303,6 +363,7 @@ export function evaluateRepo(org: string, input: RepoInput): RepoReport {
       const parsed = parseYaml(file.content);
       if (!isMap(parsed.value)) throw new YamlError('top level is not a mapping');
       workflows.push({ file: file.path, doc: parsed.value, comments: parsed.comments, ci: isCiWorkflow(triggersOf(parsed.value)) });
+      readMarkers(f, file.path, file.content);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       for (const rule of [...CI_RULES, 4]) f.add(rule, `${file.path}: cannot be parsed (${reason})`);
@@ -379,6 +440,7 @@ export function evaluateRepo(org: string, input: RepoInput): RepoReport {
 
   if (input.packageJson === null) {
     f.deviations.delete(8);
+    f.excepted.delete(8);
     f.notApplicable.set(8, 'no package.json');
   }
 
@@ -397,13 +459,16 @@ export function evaluateRepo(org: string, input: RepoInput): RepoReport {
 
 function assemble(input: RepoInput, f: Findings): RepoReport {
   const rules = RULES.map(({ id, title }): RuleResult => {
-    const manual = MANUAL.get(id);
-    if (manual !== undefined) return { id, title, status: 'manual', points: [manual] };
+    const exceptions = f.excepted.get(id) ?? [];
     const deviations = f.deviations.get(id);
-    if (deviations !== undefined && deviations.length > 0) return { id, title, status: 'deviation', points: deviations };
+    // Before manual: an invalid marker naming a manual rule must still show as a deviation.
+    if (deviations !== undefined && deviations.length > 0) return { id, title, status: 'deviation', points: deviations, exceptions };
+    const manual = MANUAL.get(id);
+    if (manual !== undefined) return { id, title, status: 'manual', points: [manual], exceptions };
+    if (exceptions.length > 0) return { id, title, status: 'exception', points: [], exceptions };
     const na = f.notApplicable.get(id);
-    if (na !== undefined) return { id, title, status: 'n/a', points: [na] };
-    return { id, title, status: 'ok', points: [] };
+    if (na !== undefined) return { id, title, status: 'n/a', points: [na], exceptions };
+    return { id, title, status: 'ok', points: [], exceptions };
   });
   return { repo: input.name, visibility: input.visibility, compliant: rules.every((r) => r.status !== 'deviation'), rules };
 }
@@ -445,7 +510,7 @@ export function formatTable(org: string, reports: readonly RepoReport[]): string
     out.push(`== ${report.repo} (${report.visibility}): ${report.compliant ? 'complies' : `${count} rule(s) deviate`}`);
     for (const rule of report.rules) {
       const head = `  ${String(rule.id).padStart(2)} ${rule.title.padEnd(width)}  ${rule.status.padEnd(9)}`;
-      const [first, ...rest] = rule.points;
+      const [first, ...rest] = [...rule.points, ...rule.exceptions.map((e) => `${e.point} [exception: ${e.reason}]`)];
       out.push(first === undefined ? head.trimEnd() : `${head}  ${first}`);
       for (const point of rest) out.push(`${' '.repeat(head.length)}  ${point}`);
     }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateRepo, exitCodeFor, type RepoInput, type RepoReport, type RuleResult } from './rules.ts';
-import { CI, ORG, OWN_WORKFLOW, POSIX_PACKAGE, SHARED_CALLER } from './fixtures.ts';
+import { evaluateRepo, exitCodeFor, formatJson, formatTable, type RepoInput, type RepoReport, type RuleResult } from './rules.ts';
+import { CI, ORG, OWN_JOB, OWN_WORKFLOW, POSIX_PACKAGE, SHARED_CALLER } from './fixtures.ts';
 
 function repo(overrides: Partial<RepoInput> = {}): RepoInput {
   return {
@@ -149,6 +149,102 @@ test('repositories without CI: rules are not applicable unless there are tests',
   const library = evaluateRepo(ORG, repo({ workflows: [{ path: '.github/workflows/lib.yml', content: calledOnly }], packageJson: null }));
   assert.equal(ruleOf(library, 1).status, 'n/a');
   assertOk(library, [4, 7]);
+});
+
+// A manual stress workflow: dispatched by hand or by pushes to a stress branch, never cancelled, long timeout. It deviates from
+// rules 3, 4 and 5 and complies with the job rules 1, 2, 6 and 8.
+const STRESS = '.github/workflows/stress.yml';
+const REASON = 'manual Windows stress run, never cancelled; measured 95 minutes';
+const STRESS_BODY = `name: Stress
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [stress]
+
+permissions:
+  contents: read
+
+${OWN_JOB.replace('timeout-minutes: 30', 'timeout-minutes: 120')}`;
+const STRESS_POINTS: ReadonlyArray<[number, string]> = [
+  [3, `${STRESS}: no workflow-level concurrency`],
+  [4, `${STRESS} jobs.verify: timeout-minutes 120 is above 30 without a comment giving the measured duration`],
+  [5, `${STRESS}: on has no pull_request trigger`],
+  [5, `${STRESS}: on.push.branches is [stress], expected [main]`],
+];
+
+function withStress(marker: string, ci: string = OWN_WORKFLOW): RepoInput {
+  return repo({ workflows: [{ path: CI, content: ci }, { path: STRESS, content: `${marker}\n${STRESS_BODY}` }] });
+}
+
+function invalidMarker(problem: string): string {
+  return `${STRESS}: invalid standard-exception marker (${problem}); it excepts nothing`;
+}
+
+test('standard-exception marker: listed rules of that file show as exception with the reason', () => {
+  const report = evaluateRepo(ORG, withStress(`# standard-exception: 3, 4, 5 -- ${REASON}`));
+  for (const id of [3, 4, 5]) {
+    const r = ruleOf(report, id);
+    assert.equal(r.status, 'exception', `rule ${id}: ${r.points.join('; ')}`);
+    assert.deepEqual(r.points, []);
+    assert.deepEqual(r.exceptions, STRESS_POINTS.filter(([rule]) => rule === id).map(([, point]) => ({ point, reason: REASON })));
+  }
+  assertOk(report, [1, 2, 6, 7, 8]);
+  assert.equal(report.compliant, true);
+  assert.equal(exitCodeFor([report]), 0);
+
+  const table = formatTable(ORG, [report]);
+  assert.match(table, /== sample \(private\): complies\n/);
+  assert.ok(table.includes(` 3 concurrency cancels PR runs only        exception  ${STRESS}: no workflow-level concurrency [exception: ${REASON}]`), table);
+  const json: unknown = JSON.parse(formatJson(ORG, [report]));
+  assert.deepEqual(json, { version: 1, org: ORG, repos: [report], summary: { checked: 1, compliant: 1, deviating: 0, deviationsByRule: [] } });
+  assert.deepEqual(ruleOf(report, 1).exceptions, []);
+});
+
+test('standard-exception marker: one without a reason is a deviation and excepts nothing', () => {
+  for (const marker of ['# standard-exception: 3, 4, 5', '# standard-exception: 3, 4, 5 --  ']) {
+    const input = withStress(marker);
+    for (const [id, point] of STRESS_POINTS) {
+      assertDeviation(input, id, point);
+      assertDeviation(input, id, invalidMarker('no reason; expected "# standard-exception: <rule ids> -- <reason>"'));
+    }
+  }
+});
+
+test('standard-exception marker: an unknown rule id is a deviation and excepts nothing', () => {
+  const input = withStress(`# standard-exception: 3, 4, 5, 12 -- ${REASON}`);
+  for (const [id, point] of STRESS_POINTS) {
+    assertDeviation(input, id, point);
+    assertDeviation(input, id, invalidMarker('unknown rule id 12'));
+  }
+  // Nothing names a real rule: the marker is reported under every workflow rule.
+  const onlyUnknown = withStress(`# standard-exception: x -- ${REASON}`);
+  for (const id of [1, 2, 3, 4, 5, 6, 8]) assertDeviation(onlyUnknown, id, invalidMarker('unknown rule id x'));
+});
+
+test('standard-exception marker: a repository-wide rule (7, 9, 10) is a deviation and excepts nothing', () => {
+  const input = withStress(`# standard-exception: 3, 4, 5, 7, 9 -- ${REASON}`);
+  const problem = invalidMarker('rules 7, 9 are repository-wide; only rules 1-6 and 8 can be excepted in a workflow');
+  for (const [id, point] of STRESS_POINTS) {
+    assertDeviation(input, id, point);
+    assertDeviation(input, id, problem);
+  }
+  assertDeviation(input, 7, problem);
+  assertDeviation(input, 9, problem);
+});
+
+test('standard-exception marker: an exception does not hide the deviations of other files', () => {
+  const ciWithoutConcurrency = OWN_WORKFLOW.replace(/concurrency:\n.*\n.*\n/, '');
+  const input = withStress(`# standard-exception: 3, 4, 5 -- ${REASON}`, ciWithoutConcurrency);
+  assertDeviation(input, 3, `${CI}: no workflow-level concurrency`);
+  const r = ruleOf(evaluateRepo(ORG, input), 3);
+  assert.deepEqual(r.points, [`${CI}: no workflow-level concurrency`]);
+  assert.deepEqual(r.exceptions, [{ point: `${STRESS}: no workflow-level concurrency`, reason: REASON }]);
+  // Only the leading comment block counts, at column 0: an indented marker or one below the first key is not a marker.
+  for (const content of [`  # standard-exception: 3, 4, 5 -- ${REASON}\n${STRESS_BODY}`, `${STRESS_BODY}# standard-exception: 3, 4, 5 -- ${REASON}\n`]) {
+    const misplaced = repo({ workflows: [{ path: CI, content: OWN_WORKFLOW }, { path: STRESS, content }] });
+    for (const [id, point] of STRESS_POINTS) assertDeviation(misplaced, id, point);
+  }
 });
 
 test('exitCodeFor maps reports to 0 (all comply) or 1 (any deviation)', () => {
