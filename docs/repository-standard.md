@@ -204,7 +204,7 @@ A repository whose install needs private repositories of the organization keeps 
 |------|--------|
 | List them pinned | `private-dependencies` lists at most 4 entries of `repository` (same owner as the caller), `ref` (full commit SHA) and `path`. |
 | One explicit read-only token | The caller passes a Contents:read token as the `checkout-token` secret by name, never with `secrets: inherit`. A missing or `NOT_CONFIGURED*` placeholder token fails the job with an `::error::` that does not print it. |
-| npm gets no token | The token reaches only the pinned `actions/checkout` steps (`persist-credentials: false`); a final `always()` step removes the checkouts. Use a fine-grained, Contents:read, repository-scoped token with a short expiry. Git is pointed at the local checkouts in `setup` (`url.<file URL>.insteadOf`) and `install` allows only the `file` protocol (`GIT_ALLOW_PROTOCOL=file npm ci`). |
+| npm gets no token | The token reaches only the pinned `actions/checkout` steps (`persist-credentials: false`); a final `always()` step removes the checkouts, but not the installed copies in `node_modules` and the npm cache, which stay on a persistent runner (use ephemeral runners, or remove them in `run`). Use a fine-grained, Contents:read, repository-scoped token with a short expiry. Git is pointed at the local checkouts in `setup` (`url.<file URL>.insteadOf`) and `install` allows only the `file` protocol (`GIT_ALLOW_PROTOCOL=file npm ci`). |
 | No fork access | The calling job skips fork pull requests with a job-level `if:`; they receive no secrets anyway. |
 
 The [README](../README.md#private-dependencies) has the calling snippet and the inputs.

@@ -104,6 +104,22 @@ test('check step: paths with ., .. or .git segments (any case) are rejected', ()
   }
 });
 
+test('check and cleanup scripts share the same entry limit, segment pattern and path rule', () => {
+  const shared = (script: string): string[] => {
+    const lines = script.split('\n').map((l) => l.trim());
+    const pick = (pattern: RegExp): string => {
+      const found = lines.map((l) => pattern.exec(l)?.[0]).find((m) => m !== undefined);
+      assert.ok(found !== undefined, `no match for ${pattern}`);
+      return found;
+    };
+    return [pick(/^const limit = .*;$/), pick(/^const segment = .*;$/), pick(/path\.split\('\/'\)\.every\(.*?\)\)/)];
+  };
+  const check = shared(heredoc(step('Check private dependencies')));
+  assert.deepEqual(shared(heredoc(step('Remove private dependencies'))), check);
+  assert.equal(check[0], 'const limit = 4;');
+  assert.match(check[2], /\.git/);
+});
+
 test('cleanup step: runs always, reads only env, removes valid paths and skips missing and invalid ones', (t) => {
   const cleanup = step('Remove private dependencies');
   assert.equal(cleanup['if'], "always() && inputs.private-dependencies != '[]'");

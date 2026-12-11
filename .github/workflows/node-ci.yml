@@ -8,7 +8,8 @@
 # Private dependencies are checked out only when the caller lists them in private-dependencies AND passes the
 # checkout-token secret: the token reaches only the pinned actions/checkout steps (the check step gets a boolean;
 # never npm, setup, install or run), no checkout persists credentials, and a final always() step removes the
-# checkouts. Input values are passed through env or action inputs, never interpolated into script text.
+# checkouts (not the copies npm ci installs into node_modules and the npm cache, which stay on a persistent runner).
+# Input values are passed through env or action inputs, never interpolated into script text.
 name: Node CI
 
 on:
@@ -106,7 +107,9 @@ jobs:
           try { list = JSON.parse(process.env.CI_PRIVATE_DEPENDENCIES); } catch { fail('private-dependencies is not valid JSON.'); }
           if (!Array.isArray(list)) fail('private-dependencies must be a JSON array.');
           if (list.length === 0) process.exit(0);
-          if (list.length > 4) fail('private-dependencies lists more than 4 repositories; the workflow has 4 checkout steps.');
+          // Twin of the "Remove private dependencies" script: keep limit, segment and the path rule identical.
+          const limit = 4;
+          if (list.length > limit) fail(`private-dependencies lists more than ${limit} repositories; the workflow has ${limit} checkout steps.`);
           const owner = (process.env.GITHUB_REPOSITORY_OWNER ?? '').toLowerCase();
           const segment = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
           list.forEach((entry, index) => {
@@ -182,8 +185,9 @@ jobs:
         env:
           CI_RUN: ${{ inputs.run }}
         run: eval "$CI_RUN"
-      # Self-hosted runners keep the workspace: remove the private sources even when an earlier step failed.
-      # Invalid entries were rejected by the check step and are skipped here; a missing path is not an error.
+      # Self-hosted runners keep the workspace: remove the dependency checkouts even when an earlier step failed.
+      # The copies npm ci installed (node_modules, npm cache) are not removed. Invalid entries were rejected by the
+      # check step and are skipped here; a missing path is not an error.
       - name: Remove private dependencies
         if: always() && inputs.private-dependencies != '[]'
         shell: bash
@@ -195,8 +199,10 @@ jobs:
           import { join } from 'node:path';
           let list = [];
           try { list = JSON.parse(process.env.CI_PRIVATE_DEPENDENCIES); } catch {}
+          // Twin of the "Check private dependencies" script: keep limit, segment and the path rule identical.
+          const limit = 4;
           const segment = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
-          for (const entry of Array.isArray(list) ? list.slice(0, 4) : []) {
+          for (const entry of Array.isArray(list) ? list.slice(0, limit) : []) {
             const path = typeof entry === 'object' && entry !== null ? entry.path : undefined;
             if (typeof path !== 'string' || !path.split('/').every((s) => segment.test(s) && s.toLowerCase() !== '.git')) continue;
             rmSync(join(process.env.GITHUB_WORKSPACE, path), { recursive: true, force: true });

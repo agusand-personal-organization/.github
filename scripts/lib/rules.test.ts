@@ -57,7 +57,7 @@ test('a conforming caller of the shared workflow passes every checkable rule', (
   assert.equal(report.compliant, true);
 });
 
-test('a caller using path, setup, private-dependencies, the checkout-token secret and pinned images passes every checkable rule', () => {
+test('check-standard parses a shared-workflow caller with if, path, setup, private-dependencies, secrets and pinned images and finds rules 1-8 ok', () => {
   const sha = 'afcff1ef289a825a6f3df5b7df1117f37ca9331f';
   const content = `${HEADER}
 jobs:
