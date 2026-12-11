@@ -196,6 +196,23 @@ const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CEILING_DIRECTO
 | Fixes are new commits | Review findings are answered with new commits; history the reviewer already read is not rewritten. |
 | Push once at the end when possible | Every push starts CI; one push per session saves runner time. |
 
+## Local verification and CI
+
+Guidance, not a numbered rule: `check-standard` does not check it. CI already runs the full suite on Ubuntu and Windows; local runs
+catch what CI would catch later, faster, and do not repeat CI.
+
+| Where | What runs |
+|-------|-----------|
+| Locally, before pushing | The type check or build, `git diff --check`, and the test files of the areas the change touches. A failure shows there first and is fastest to diagnose. |
+| CI | The full test suite on Ubuntu and Windows. Run the full suite locally only to reproduce or diagnose a CI failure, or in a repository with no CI yet. |
+
+- **Self-hosted runners share the machine.** A runner may run on a developer's machine. A full local suite, another session's tests or
+  several agents running at once compete with the runner's job and cause timeouts that look like test failures. Do not run a full local
+  suite while that machine's runner has a job. When a CI failure is a timeout, check the machine's load and re-run the failed job before
+  changing code.
+- **Verification plans say the same.** An agent-written verification plan (spec) states "focused tests, type check and diff check
+  locally; full suite on CI", not "npm test".
+
 ## Private dependencies
 
 A repository whose install needs private repositories of the organization keeps using the shared workflow:
