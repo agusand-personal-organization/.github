@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluateRepo, exitCodeFor, formatJson, formatTable, type RepoInput, type RepoReport, type RuleResult } from './rules.ts';
-import { CI, ORG, OWN_JOB, OWN_WORKFLOW, POSIX_PACKAGE, SHARED_CALLER } from './fixtures.ts';
+import { CI, HEADER, ORG, OWN_JOB, OWN_WORKFLOW, POSIX_PACKAGE, SHARED_CALLER } from './fixtures.ts';
 
 function repo(overrides: Partial<RepoInput> = {}): RepoInput {
   return {
@@ -54,6 +54,41 @@ test('a conforming caller of the shared workflow passes every checkable rule', (
   assertOk(report, [1, 2, 3, 4, 5, 6, 7, 8]);
   assert.equal(ruleOf(report, 9).status, 'manual');
   assert.equal(ruleOf(report, 10).status, 'manual');
+  assert.equal(report.compliant, true);
+});
+
+test('a caller using path, setup, private-dependencies, the checkout-token secret and pinned images passes every checkable rule', () => {
+  const sha = 'afcff1ef289a825a6f3df5b7df1117f37ca9331f';
+  const content = `${HEADER}
+jobs:
+  tests:
+    # Never grant private dependency access to fork pull requests.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: ${ORG}/.github/.github/workflows/node-ci.yml@main
+    with:
+      os: '["ubuntu-24.04","windows-2025"]'
+      timeout-minutes: 15
+      path: harness
+      private-dependencies: |
+        [
+          {"repository": "${ORG}/dependency-a", "ref": "${sha}", "path": "private-dependencies/dependency-a"},
+          {"repository": "${ORG}/dependency-b", "ref": "${sha}", "path": "private-dependencies/dependency-b"}
+        ]
+      setup: |
+        node scripts/ci-git-config.mts
+        node --input-type=module <<'NODE'
+        appendFileSync(process.env.GITHUB_ENV, \`ENTRY=\${entry}\\n\`);
+        NODE
+      install: GIT_ALLOW_PROTOCOL=file npm ci --no-audit --no-fund
+      run: |
+        npm run typecheck
+        node scripts/check.mts "$ENTRY"
+        npm test
+    secrets:
+      checkout-token: \${{ secrets.CI_DEPENDENCIES_TOKEN }}
+`;
+  const report = evaluateRepo(ORG, repo({ workflows: [{ path: CI, content }] }));
+  assertOk(report, [1, 2, 3, 4, 5, 6, 7, 8]);
   assert.equal(report.compliant, true);
 });
 

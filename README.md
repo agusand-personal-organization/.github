@@ -3,7 +3,8 @@
 Shared CI workflow and repository standard of `agusand-personal-organization`.
 
 - [`.github/workflows/node-ci.yml`](.github/workflows/node-ci.yml): a reusable workflow that runs a Node project's checks on Ubuntu and
-  Windows and picks GitHub-hosted or self-hosted runners from the caller's `CI_RUNNERS` variable.
+  Windows and picks GitHub-hosted or self-hosted runners from the caller's `CI_RUNNERS` variable; it can also check out private
+  dependencies of the caller's organization with a caller-supplied token.
 - [`docs/repository-standard.md`](docs/repository-standard.md): the ten rules every repository follows, with reasons, snippets and a
   compliance checklist.
 
@@ -82,9 +83,47 @@ nothing and is a deviation itself. Any other exception written next to a deviati
 | `timeout-minutes` | number | `30` | Job timeout. More than 30 needs a comment in the caller with the measured duration that justifies it. |
 | `self-hosted-linux` | string (JSON array) | `'["self-hosted","Linux","X64"]'` | Runner labels for `os` entries that do not start with `windows`, used when `CI_RUNNERS` is `self-hosted`. |
 | `self-hosted-windows` | string (JSON array) | `'["self-hosted","Windows","X64"]'` | Runner labels for `os` entries that start with `windows`, used when `CI_RUNNERS` is `self-hosted`. |
+| `path` | string | `''` (workspace root) | Directory under the workspace where the caller repository is checked out; `setup`, `install` and `run` execute there and the npm cache reads its `package-lock.json`. |
+| `private-dependencies` | string (JSON array) | `'[]'` | Private repositories to check out before `setup`; see [Private dependencies](#private-dependencies). |
+| `setup` | string | `''` (step skipped) | Commands run with bash in their own step before `install`, so values appended to `$GITHUB_ENV` reach `install` and `run`. |
+
+| Secret | Required | Meaning |
+|--------|----------|---------|
+| `checkout-token` | no | Contents:read token for the repositories in `private-dependencies`; required when that list is not empty. |
+
+The defaults keep the workflow's behaviour for callers that do not set the new inputs: the new steps are skipped and the existing
+steps receive empty values, which mean the action's or runner's default.
 
 There is no runner input: `vars` in a called workflow resolves to the caller repository's variables, so the workflow reads
 `CI_RUNNERS` itself.
+
+## Private dependencies
+
+A caller whose `npm ci` resolves dependencies from private repositories of its own organization lists them and passes one token:
+
+```yaml
+jobs:
+  verify:
+    # Secrets are empty for fork pull requests; skip them instead of failing.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: agusand-personal-organization/.github/.github/workflows/node-ci.yml@main
+    with:
+      path: app
+      private-dependencies: |
+        [{"repository": "agusand-personal-organization/some-library", "ref": "<40-hex commit>", "path": "private-dependencies/some-library"}]
+      setup: node scripts/ci-git-config.mts
+      run: npm test
+    secrets:
+      checkout-token: ${{ secrets.CI_DEPENDENCIES_TOKEN }}
+```
+
+| Point | Behaviour |
+|-------|-----------|
+| Entries | At most 4, each exactly `repository` (`<caller owner>/<name>`), `ref` (a full 40-character commit SHA) and `path` (relative, no `.` or `..` segments). Anything else fails the job with an `::error::` naming the entry index. |
+| Token | Pass it explicitly under `secrets:`, never `secrets: inherit`. An absent token, or one starting with `NOT_CONFIGURED`, fails the job with an `::error::` that does not print it. |
+| Where the token goes | Only to the check step and the `actions/checkout` steps (pinned by commit SHA, `persist-credentials: false`). `setup`, `install` and `run` never receive it, and no checkout leaves it in `.git/config`. |
+| npm | Gets no token: point Git at the local checkouts in `setup` (for example `url.<file URL>.insteadOf` written as `GIT_CONFIG_*` to `$GITHUB_ENV`) and allow the `file` protocol in `install` (`GIT_ALLOW_PROTOCOL=file npm ci`). |
+| Fork pull requests | Receive no secrets; the caller's job-level `if:` above skips them. |
 
 ## Switch runners
 
@@ -111,7 +150,7 @@ not available to that repository's pull requests from forks.
 | Need | How the caller handles it |
 |------|---------------------------|
 | A build or setup command between install and checks | Put it first in `run` (for example `npm run build` on its own line), or replace `install` (for example `npm ci && npm run build`). |
-| Checking out a private dependency, or any step that needs a secret or another action | The shared workflow takes no secrets and has a fixed list of steps. Write the job in the repository itself from the [reference workflow](docs/repository-standard.md#reference-workflow), keeping rules 1-6 and 8, and add the steps there. |
+| Any step that needs another secret or another action | The shared workflow takes only `checkout-token` (for [private dependencies](#private-dependencies)) and has a fixed list of steps. Write the job in the repository itself from the [reference workflow](docs/repository-standard.md#reference-workflow), keeping rules 1-6 and 8, and add the steps there. |
 | Package managers other than npm | Same as above: the cache settings and default install assume npm. |
 | `.gitattributes`, test isolation, delivery (rules 7, 9, 10) | Done in the repository and its pull requests; see the [standard](docs/repository-standard.md). |
 

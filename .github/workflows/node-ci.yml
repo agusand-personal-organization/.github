@@ -5,6 +5,10 @@
 #
 # Security: this repository is public and the organization has self-hosted runners. It must never contain a
 # workflow triggered by anything other than workflow_call, so no fork pull request can reach a self-hosted runner.
+# Private dependencies are checked out only when the caller lists them in private-dependencies AND passes the
+# checkout-token secret: that token reaches only the token check and the pinned actions/checkout steps (never npm,
+# setup, install or run), and no checkout persists credentials. Input values are passed through env or action
+# inputs, never interpolated into script text.
 name: Node CI
 
 on:
@@ -38,6 +42,22 @@ on:
         description: JSON array of runner labels used for Windows entries of os when CI_RUNNERS is self-hosted.
         type: string
         default: '["self-hosted","Windows","X64"]'
+      path:
+        description: Directory under the workspace where the caller repository is checked out; setup, install and run execute there. Empty means the workspace root.
+        type: string
+        default: ''
+      private-dependencies:
+        description: 'JSON array (at most 4) of {"repository":"<caller owner>/<name>","ref":"<40-hex commit>","path":"<relative path>"} checked out with the checkout-token secret before setup.'
+        type: string
+        default: '[]'
+      setup:
+        description: Commands run with bash in their own step after the private dependency checkouts and before the install, so values they append to $GITHUB_ENV reach install and run.
+        type: string
+        default: ''
+    secrets:
+      checkout-token:
+        description: Contents:read token for the repositories in private-dependencies. Required when that list is not empty.
+        required: false
 
 permissions:
   contents: read
@@ -58,8 +78,10 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.os) }}
     steps:
+      # An empty path, cache-dependency-path or working-directory means the action's or runner's default.
       - uses: actions/checkout@v7
         with:
+          path: ${{ inputs.path }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -67,14 +89,94 @@ jobs:
           # Self-hosted runners keep ~/.npm between runs; the Actions cache would move gigabytes for nothing.
           cache: ${{ vars.CI_RUNNERS != 'self-hosted' && 'npm' || '' }}
           package-manager-cache: ${{ vars.CI_RUNNERS != 'self-hosted' }}
+          cache-dependency-path: ${{ inputs.path != '' && format('{0}/package-lock.json', inputs.path) || '' }}
+      # Fails with ::error:: (never the token value) when the list is malformed, too long, outside the caller's owner,
+      # not pinned to a commit, or when checkout-token is absent or a NOT_CONFIGURED placeholder.
+      - name: Check private dependencies
+        if: inputs.private-dependencies != '[]'
+        shell: bash
+        env:
+          CI_PRIVATE_DEPENDENCIES: ${{ inputs.private-dependencies }}
+          CI_CHECKOUT_TOKEN: ${{ secrets.checkout-token }}
+        run: |
+          node --input-type=module <<'NODE'
+          const fail = (message) => { console.log(`::error::${message}`); process.exit(1); };
+          let list;
+          try { list = JSON.parse(process.env.CI_PRIVATE_DEPENDENCIES); } catch { fail('private-dependencies is not valid JSON.'); }
+          if (!Array.isArray(list)) fail('private-dependencies must be a JSON array.');
+          if (list.length === 0) process.exit(0);
+          if (list.length > 4) fail('private-dependencies lists more than 4 repositories; the workflow has 4 checkout steps.');
+          const owner = (process.env.GITHUB_REPOSITORY_OWNER ?? '').toLowerCase();
+          const segment = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+          list.forEach((entry, index) => {
+            const at = `private-dependencies[${index}]`;
+            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)
+              || Object.keys(entry).sort().join() !== 'path,ref,repository') fail(`${at} must have exactly repository, ref and path.`);
+            const { repository, ref, path } = entry;
+            const parts = typeof repository === 'string' ? repository.split('/') : [];
+            if (parts.length !== 2 || parts[0].toLowerCase() !== owner || !segment.test(parts[1])) fail(`${at}.repository must be <caller owner>/<name>.`);
+            if (typeof ref !== 'string' || !/^[0-9a-f]{40}$/.test(ref)) fail(`${at}.ref must be a full 40-character commit SHA.`);
+            if (typeof path !== 'string' || !path.split('/').every((s) => segment.test(s))) fail(`${at}.path must be a relative path without . or .. segments.`);
+          });
+          const token = process.env.CI_CHECKOUT_TOKEN ?? '';
+          if (token === '' || token.startsWith('NOT_CONFIGURED')) {
+            fail('private-dependencies is set but the checkout-token secret is absent or a placeholder: pass a Contents:read token for those repositories.');
+          }
+          NODE
+      # One step per slot: steps cannot loop. A missing entry is null, so its step is skipped.
+      - name: Check out private dependency 1
+        if: fromJSON(inputs.private-dependencies)[0]
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(inputs.private-dependencies)[0].repository }}
+          ref: ${{ fromJSON(inputs.private-dependencies)[0].ref }}
+          path: ${{ fromJSON(inputs.private-dependencies)[0].path }}
+          token: ${{ secrets.checkout-token }}
+          persist-credentials: false
+      - name: Check out private dependency 2
+        if: fromJSON(inputs.private-dependencies)[1]
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(inputs.private-dependencies)[1].repository }}
+          ref: ${{ fromJSON(inputs.private-dependencies)[1].ref }}
+          path: ${{ fromJSON(inputs.private-dependencies)[1].path }}
+          token: ${{ secrets.checkout-token }}
+          persist-credentials: false
+      - name: Check out private dependency 3
+        if: fromJSON(inputs.private-dependencies)[2]
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(inputs.private-dependencies)[2].repository }}
+          ref: ${{ fromJSON(inputs.private-dependencies)[2].ref }}
+          path: ${{ fromJSON(inputs.private-dependencies)[2].path }}
+          token: ${{ secrets.checkout-token }}
+          persist-credentials: false
+      - name: Check out private dependency 4
+        if: fromJSON(inputs.private-dependencies)[3]
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(inputs.private-dependencies)[3].repository }}
+          ref: ${{ fromJSON(inputs.private-dependencies)[3].ref }}
+          path: ${{ fromJSON(inputs.private-dependencies)[3].path }}
+          token: ${{ secrets.checkout-token }}
+          persist-credentials: false
       # Commands are passed through env and evaluated by bash, never interpolated into the script text.
+      - name: Setup
+        if: inputs.setup != ''
+        shell: bash
+        working-directory: ${{ inputs.path }}
+        env:
+          CI_SETUP: ${{ inputs.setup }}
+        run: eval "$CI_SETUP"
       - name: Install
         shell: bash
+        working-directory: ${{ inputs.path }}
         env:
           CI_INSTALL: ${{ inputs.install }}
         run: eval "$CI_INSTALL"
       - name: Verify
         shell: bash
+        working-directory: ${{ inputs.path }}
         env:
           CI_RUN: ${{ inputs.run }}
         run: eval "$CI_RUN"

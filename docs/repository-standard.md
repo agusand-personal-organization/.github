@@ -7,7 +7,8 @@ at a time.
 ## Quick path
 
 1. Call the [shared workflow](../README.md#use-the-shared-workflow) from `.github/workflows/ci.yml`. It covers rules 1, 2, 4, 6 and 8;
-   the caller adds rules 3 and 5. A repository that cannot use it copies the [reference workflow](#reference-workflow) instead.
+   the caller adds rules 3 and 5. Private dependencies of the organization are covered too: see
+   [private dependencies](#private-dependencies). A repository that cannot use it copies the [reference workflow](#reference-workflow) instead.
 2. Add `.gitattributes` with `* text=auto eol=lf` ([rule 7](#7-line-endings-are-lf-everywhere)).
 3. Set the runner variable: `gh variable set CI_RUNNERS -R agusand-personal-organization/<repo> --body self-hosted`.
 4. Go through the [compliance checklist](#compliance-checklist) and copy it into the pull request that adopts the standard.
@@ -195,9 +196,22 @@ const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CEILING_DIRECTO
 | Fixes are new commits | Review findings are answered with new commits; history the reviewer already read is not rewritten. |
 | Push once at the end when possible | Every push starts CI; one push per session saves runner time. |
 
+## Private dependencies
+
+A repository whose install needs private repositories of the organization keeps using the shared workflow:
+
+| Rule | Detail |
+|------|--------|
+| List them pinned | `private-dependencies` lists at most 4 entries of `repository` (same owner as the caller), `ref` (full commit SHA) and `path`. |
+| One explicit read-only token | The caller passes a Contents:read token as the `checkout-token` secret by name, never with `secrets: inherit`. A missing or `NOT_CONFIGURED*` placeholder token fails the job with an `::error::` that does not print it. |
+| npm gets no token | The token reaches only the check and the pinned `actions/checkout` steps (`persist-credentials: false`). Git is pointed at the local checkouts in `setup` (`url.<file URL>.insteadOf`) and `install` allows only the `file` protocol (`GIT_ALLOW_PROTOCOL=file npm ci`). |
+| No fork access | The calling job skips fork pull requests with a job-level `if:`; they receive no secrets anyway. |
+
+The [README](../README.md#private-dependencies) has the calling snippet and the inputs.
+
 ## Reference workflow
 
-For a repository that cannot use the shared workflow (for example it needs a secret, a private dependency checkout or extra actions),
+For a repository that cannot use the shared workflow (for example it needs another secret or extra actions),
 `.github/workflows/ci.yml` written in the repository itself. It satisfies rules 1-6 and 8. Replace the steps after `npm ci` with the
 repository's own checks and add the extra steps where they belong.
 
