@@ -88,6 +88,15 @@ test('only the checkout steps receive the token; the check step gets a boolean',
   }
 });
 
+test('every action the workflow uses is pinned by a full commit SHA with a version comment', () => {
+  const uses = steps().map((s) => s['uses']).filter((u): u is string => typeof u === 'string');
+  assert.ok(uses.length >= 6, `expected the 2 setup and 4 private checkout actions, found ${uses.length}`);
+  for (const u of uses) assert.match(u, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, u);
+  const lines = WORKFLOW.split(/\r?\n/).filter((l) => /^\s*(- )?uses:/.test(l));
+  assert.equal(lines.length, uses.length);
+  for (const line of lines) assert.match(line, /@[0-9a-f]{40} # v\d+\.\d+\.\d+$/, line);
+});
+
 test('check step: a valid list with a token passes; an empty list needs no token', () => {
   assert.deepEqual(guard(entry('private-dependencies/library'), true), { code: 0, out: '' });
   assert.deepEqual(guard(' [ ]\n', false), { code: 0, out: '' });

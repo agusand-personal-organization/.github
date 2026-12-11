@@ -44,7 +44,7 @@ strategy:
   matrix:
     os: [ubuntu-latest, windows-latest]
 steps:
-  - uses: actions/setup-node@v7
+  - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
     with:
       node-version: 24
 ```
@@ -136,7 +136,7 @@ with an unknown rule id or with a repository-wide rule excepts nothing and is it
 ### 6. No Actions npm cache on self-hosted runners
 
 ```yaml
-- uses: actions/setup-node@v7
+- uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
   with:
     node-version: 24
     # Self-hosted runners keep ~/.npm between runs; the Actions cache would move gigabytes for nothing.
@@ -252,10 +252,10 @@ jobs:
           - os: windows-latest
             selfHosted: '["self-hosted","Windows","X64"]'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           # Self-hosted runners keep ~/.npm between runs; the Actions cache would move gigabytes for nothing.

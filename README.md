@@ -158,3 +158,5 @@ not available to that repository's pull requests from forks.
 | `.gitattributes`, test isolation, delivery (rules 7, 9, 10) | Done in the repository and its pull requests; see the [standard](docs/repository-standard.md). |
 
 The workflow is referenced by `@main`, so callers receive its changes on their next run. Keep changes to its inputs backward compatible.
+Every action it uses is pinned by full commit SHA with the version in a comment (for example
+`actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`); update a pin by resolving the new tag to its commit.
