@@ -119,11 +119,14 @@ jobs:
 
 | Point | Behaviour |
 |-------|-----------|
-| Entries | At most 4, each exactly `repository` (`<caller owner>/<name>`), `ref` (a full 40-character commit SHA) and `path` (relative, no `.` or `..` segments). Anything else fails the job with an `::error::` naming the entry index. |
+| Entries | At most 4, each exactly `repository` (`<caller owner>/<name>`), `ref` (a full 40-character commit SHA) and `path` (relative, no `.`, `..` or `.git` segments). Anything else fails the job with an `::error::` naming the entry index. |
 | Token | Pass it explicitly under `secrets:`, never `secrets: inherit`. An absent token, or one starting with `NOT_CONFIGURED`, fails the job with an `::error::` that does not print it. |
-| Where the token goes | Only to the check step and the `actions/checkout` steps (pinned by commit SHA, `persist-credentials: false`). `setup`, `install` and `run` never receive it, and no checkout leaves it in `.git/config`. |
+| Where the token goes | Only to the `actions/checkout` steps (pinned by commit SHA, `persist-credentials: false`); the check step receives only whether a usable token was passed. `setup`, `install` and `run` never receive it, and no checkout leaves it in `.git/config`. |
+| Cleanup | A last step (`if: always()`) removes the listed paths from the workspace, so private sources do not stay on persistent self-hosted runners. |
 | npm | Gets no token: point Git at the local checkouts in `setup` (for example `url.<file URL>.insteadOf` written as `GIT_CONFIG_*` to `$GITHUB_ENV`) and allow the `file` protocol in `install` (`GIT_ALLOW_PROTOCOL=file npm ci`). |
-| Fork pull requests | Receive no secrets; the caller's job-level `if:` above skips them. |
+| Fork pull requests | Receive no secrets; the caller's job-level `if:` above skips them. Never call this workflow with the token from `pull_request_target` or `workflow_run` on a fork's ref: that runs fork code with the secret. |
+| Dependabot | Dependabot pull requests read Dependabot secrets, not Actions secrets: store the same token as a Dependabot secret with the same name, or their job fails at the token check. |
+| Residual risk | The token lives in the same job as the caller's `install` and `run` code. Environment, files and Git config never carry it, but code that can read process memory on the runner could read the job's secrets. Use a fine-grained token, read-only (Contents: read), scoped to the listed repositories, with a short expiry. |
 
 ## Switch runners
 

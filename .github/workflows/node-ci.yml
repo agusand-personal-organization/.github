@@ -6,9 +6,9 @@
 # Security: this repository is public and the organization has self-hosted runners. It must never contain a
 # workflow triggered by anything other than workflow_call, so no fork pull request can reach a self-hosted runner.
 # Private dependencies are checked out only when the caller lists them in private-dependencies AND passes the
-# checkout-token secret: that token reaches only the token check and the pinned actions/checkout steps (never npm,
-# setup, install or run), and no checkout persists credentials. Input values are passed through env or action
-# inputs, never interpolated into script text.
+# checkout-token secret: the token reaches only the pinned actions/checkout steps (the check step gets a boolean;
+# never npm, setup, install or run), no checkout persists credentials, and a final always() step removes the
+# checkouts. Input values are passed through env or action inputs, never interpolated into script text.
 name: Node CI
 
 on:
@@ -97,7 +97,8 @@ jobs:
         shell: bash
         env:
           CI_PRIVATE_DEPENDENCIES: ${{ inputs.private-dependencies }}
-          CI_CHECKOUT_TOKEN: ${{ secrets.checkout-token }}
+          # Only whether a usable token was passed, never the token itself.
+          CI_HAS_TOKEN: ${{ secrets.checkout-token != '' && !startsWith(secrets.checkout-token, 'NOT_CONFIGURED') }}
         run: |
           node --input-type=module <<'NODE'
           const fail = (message) => { console.log(`::error::${message}`); process.exit(1); };
@@ -116,10 +117,11 @@ jobs:
             const parts = typeof repository === 'string' ? repository.split('/') : [];
             if (parts.length !== 2 || parts[0].toLowerCase() !== owner || !segment.test(parts[1])) fail(`${at}.repository must be <caller owner>/<name>.`);
             if (typeof ref !== 'string' || !/^[0-9a-f]{40}$/.test(ref)) fail(`${at}.ref must be a full 40-character commit SHA.`);
-            if (typeof path !== 'string' || !path.split('/').every((s) => segment.test(s))) fail(`${at}.path must be a relative path without . or .. segments.`);
+            if (typeof path !== 'string' || !path.split('/').every((s) => segment.test(s) && s.toLowerCase() !== '.git')) {
+              fail(`${at}.path must be a relative path without ., .. or .git segments.`);
+            }
           });
-          const token = process.env.CI_CHECKOUT_TOKEN ?? '';
-          if (token === '' || token.startsWith('NOT_CONFIGURED')) {
+          if (process.env.CI_HAS_TOKEN !== 'true') {
             fail('private-dependencies is set but the checkout-token secret is absent or a placeholder: pass a Contents:read token for those repositories.');
           }
           NODE
@@ -180,3 +182,23 @@ jobs:
         env:
           CI_RUN: ${{ inputs.run }}
         run: eval "$CI_RUN"
+      # Self-hosted runners keep the workspace: remove the private sources even when an earlier step failed.
+      # Invalid entries were rejected by the check step and are skipped here; a missing path is not an error.
+      - name: Remove private dependencies
+        if: always() && inputs.private-dependencies != '[]'
+        shell: bash
+        env:
+          CI_PRIVATE_DEPENDENCIES: ${{ inputs.private-dependencies }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { rmSync } from 'node:fs';
+          import { join } from 'node:path';
+          let list = [];
+          try { list = JSON.parse(process.env.CI_PRIVATE_DEPENDENCIES); } catch {}
+          const segment = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+          for (const entry of Array.isArray(list) ? list.slice(0, 4) : []) {
+            const path = typeof entry === 'object' && entry !== null ? entry.path : undefined;
+            if (typeof path !== 'string' || !path.split('/').every((s) => segment.test(s) && s.toLowerCase() !== '.git')) continue;
+            rmSync(join(process.env.GITHUB_WORKSPACE, path), { recursive: true, force: true });
+          }
+          NODE
