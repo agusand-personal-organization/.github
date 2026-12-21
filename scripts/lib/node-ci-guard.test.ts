@@ -292,6 +292,63 @@ test('checkout step: the credential tests catch a variant that stores the header
   assert.deepEqual(filesHoldingCredential(directory), [join(directory, '.git', 'config')], 'the file scan does not find the token');
 });
 
+interface Spawn { a: string[]; e: Record<string, string> }
+
+/** Runs the checkout script (optionally altered) for one entry, recording the arguments and environment of every git spawn. */
+function recordedCheckout(f: Fixture, alter: (script: string) => string = (s) => s): { r: Result; calls: Spawn[] } {
+  const log = join(f.root, 'spawns.jsonl');
+  const original = heredoc(step(CHECKOUT));
+  const anchor = "import { spawnSync } from 'node:child_process';";
+  assert.ok(original.includes(anchor), 'the substitution anchor is gone from the script');
+  const wrapped = alter(original).replace(anchor, `import { spawnSync as real } from 'node:child_process';
+import { appendFileSync as logTo } from 'node:fs';
+const spawnSync = (c, a, o) => { logTo(${JSON.stringify(log)}, JSON.stringify({ a, e: o.env }) + '\\n'); return real(c, a, o); };`);
+  const r = runScript(wrapped, f.root, { ...f.env, CI_PRIVATE_DEPENDENCIES: list(entry(f.sha, 'x')), CI_CHECKOUT_TOKEN: FAKE_TOKEN });
+  return { r, calls: readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Spawn) };
+}
+
+/** Asserts that only the fetch child carries the header, through GIT_CONFIG_*, and that no argv or raw token env does. */
+function assertOnlyFetchCarriesHeader(calls: Spawn[]): void {
+  for (const c of calls) {
+    assert.ok(!c.a.some((x) => x.includes(FAKE_TOKEN) || x.includes(FAKE_HEADER)), 'credential in argv');
+    assert.ok(!('CI_CHECKOUT_TOKEN' in c.e) && !Object.values(c.e).some((v) => v.includes(FAKE_TOKEN)), 'raw token in env');
+    const carries = Object.values(c.e).some((v) => v.includes(FAKE_HEADER));
+    assert.equal(carries, c.a[0] === 'fetch', `${c.a[0]} header=${carries}`);
+    assert.equal(c.e['GCM_INTERACTIVE'] === 'Never', c.a[0] === 'fetch', `${c.a[0]} GCM_INTERACTIVE=${c.e['GCM_INTERACTIVE']}`);
+  }
+  const env = calls.find((c) => c.a[0] === 'fetch')?.e;
+  assert.ok(env, 'no fetch was spawned');
+  assert.equal(env['GIT_CONFIG_COUNT'], '1');
+  assert.equal(env['GIT_CONFIG_KEY_0'], 'http.https://github.com/.extraheader');
+  assert.equal(env['GIT_CONFIG_VALUE_0'], `AUTHORIZATION: basic ${FAKE_HEADER}`);
+  assert.equal(env['GIT_TERMINAL_PROMPT'], '0');
+  assert.equal(env['GCM_INTERACTIVE'], 'Never');
+}
+
+test('checkout step: only the fetch child gets the header, via GIT_CONFIG_*; no argv or other child carries the credential', (t) => {
+  const { r, calls } = recordedCheckout(fixture(t));
+  assert.equal(r.code, 0, r.out);
+  assertOnlyFetchCarriesHeader(calls);
+});
+
+test('checkout step: the spawn assertions catch a variant whose fetch does not get the header', (t) => {
+  const fetchCall = "directory, authenticated);";
+  const { r, calls } = recordedCheckout(fixture(t), (script) => {
+    assert.ok(script.includes(fetchCall), 'the substitution anchor is gone from the script');
+    return script.replace(fetchCall, 'directory, environment);');
+  });
+  assert.equal(r.code, 0, r.out);
+  assert.throws(() => assertOnlyFetchCarriesHeader(calls), /fetch header=false/);
+});
+
+test('checkout step: a manifest left by an earlier run is replaced by this run\'s paths only', (t) => {
+  const f = fixture(t);
+  writeFileSync(manifest(f), 'stale/one\nprivate-dependencies/old\n');
+  const paths = ['private-dependencies/a', 'b'];
+  assert.equal(checkout(f, list(...paths.map((p) => entry(f.sha, p)))).code, 0);
+  assert.deepEqual(readFileSync(manifest(f), 'utf8').split('\n'), [...paths, '']);
+});
+
 test('checkout step: a failed fetch stops the loop, names no token, and the manifest still lists every directory created', (t) => {
   const f = fixture(t);
   const absent = 'b'.repeat(40);

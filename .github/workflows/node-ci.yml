@@ -107,7 +107,7 @@ jobs:
         run: |
           node --input-type=module <<'NODE'
           import { spawnSync } from 'node:child_process';
-          import { appendFileSync, rmSync } from 'node:fs';
+          import { appendFileSync, rmSync, writeFileSync } from 'node:fs';
           import { join } from 'node:path';
           const fail = (message) => { console.log(`::error::${message}`); process.exit(1); };
           let list;
@@ -144,6 +144,7 @@ jobs:
             GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
             GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${header}`,
             GIT_TERMINAL_PROMPT: '0',
+            GCM_INTERACTIVE: 'Never',
           };
           const git = (args, cwd, env = environment) => spawnSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
           const run = (repository, args, cwd, env) => {
@@ -153,9 +154,11 @@ jobs:
             fail(`git ${args[0]} failed for ${repository} (${result.error?.message ?? `exit ${result.status}`}).`);
           };
           const workspace = process.env.GITHUB_WORKSPACE;
-          // The cleanup step removes exactly these paths. A path is recorded before anything is created for it, so a
-          // failure in any later command still leaves it listed.
+          // The cleanup step removes exactly these paths. The manifest starts empty, so lines of an earlier run on a kept
+          // runner are not carried over. A path is recorded before anything is created for it, so a failure in any later
+          // command still leaves it listed.
           const manifest = join(process.env.RUNNER_TEMP, 'private-dependencies.paths');
+          writeFileSync(manifest, '');
           for (const { repository, ref, path } of list) {
             appendFileSync(manifest, `${path}\n`);
             const directory = join(workspace, path);

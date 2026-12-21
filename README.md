@@ -126,7 +126,8 @@ jobs:
 | npm | Gets no token: point Git at the local checkouts in `setup` (for example `url.<file URL>.insteadOf` written as `GIT_CONFIG_*` to `$GITHUB_ENV`) and allow the `file` protocol in `install` (`GIT_ALLOW_PROTOCOL=file npm ci`). |
 | Fork pull requests | Receive no secrets; the caller's job-level `if:` above skips them. Never call this workflow with the token from `pull_request_target` or `workflow_run` on a fork's ref: that runs fork code with the secret. |
 | Dependabot | Dependabot pull requests read Dependabot secrets, not Actions secrets: store the same token as a Dependabot secret with the same name, or their job fails at the token check. |
-| Residual risk | The token lives in the same job as the caller's `install` and `run` code. Environment, files and Git config never carry it, but code that can read process memory on the runner could read the job's secrets. Use a fine-grained token, read-only (Contents: read), scoped to the listed repositories, with a short expiry. |
+| Residual risk | The token lives only in the checkout step's environment and in the environment of its `git fetch` child; never in an argument, a file or Git config, and the `install` and `run` steps never see it. It is still a secret of the same job as the caller's `install` and `run` code, so code that can read process memory on the runner could read the job's secrets. Use a fine-grained token, read-only (Contents: read), scoped to the listed repositories, with a short expiry. |
+| Known limits | The cleanup step checks that a recorded path is inside the workspace by its text, not through symlinks, so a symlink in the workspace that points outside is followed. It removes only the listed directories: empty parents created for a nested path (for example `private-dependencies/`) stay. |
 
 ## Switch runners
 
