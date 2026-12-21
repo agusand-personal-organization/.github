@@ -1,18 +1,23 @@
-// Regression tests of the private dependency steps of .github/workflows/node-ci.yml: which steps can see the checkout
-// token, the check step's validation and the cleanup step. The embedded node scripts run locally; no network, no Actions.
+// Regression tests of the private dependency steps of .github/workflows/node-ci.yml: which step can see the checkout
+// token, the single checkout step (validation, git fetch, manifest) and the cleanup step that reads only the manifest.
+// The embedded node scripts run locally against a bare repository on disk; no network, no Actions.
 
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseYaml, type Yaml, type YamlMap } from './yaml.ts';
 
 const WORKFLOW = readFileSync(new URL('../../.github/workflows/node-ci.yml', import.meta.url), 'utf8');
-const SHA = 'afcff1ef289a825a6f3df5b7df1117f37ca9331f';
 const OWNER = 'example-org';
 const TOKEN_REF = 'secrets.checkout-token';
+const CHECKOUT = 'Check out private dependencies';
+const REMOVE = 'Remove private dependencies';
+const FAKE_TOKEN = 'fake-token-for-tests-0123456789';
+const FAKE_HEADER = Buffer.from(`x-access-token:${FAKE_TOKEN}`).toString('base64');
 const MISSING_TOKEN = '::error::private-dependencies is set but the checkout-token secret is absent or a placeholder: '
   + 'pass a Contents:read token for those repositories.';
 
@@ -41,6 +46,12 @@ function field(map: YamlMap, key: string): string {
   return String(value);
 }
 
+function envOf(s: YamlMap): YamlMap {
+  const env = s['env'];
+  assert.ok(isMap(env), `${String(s['name'])} has no env`);
+  return env;
+}
+
 /** The node script of a step's `node --input-type=module <<'NODE'` heredoc. */
 function heredoc(s: YamlMap): string {
   const run = field(s, 'run');
@@ -52,104 +63,283 @@ function heredoc(s: YamlMap): string {
 
 interface Result { code: number | null; out: string }
 
-function runScript(script: string, env: Record<string, string>): Result {
-  const r = spawnSync(process.execPath, ['--input-type=module'], { input: script, encoding: 'utf8', env: { ...process.env, ...env } });
+function runScript(script: string, cwd: string, env: Record<string, string>): Result {
+  const r = spawnSync(process.execPath, ['--input-type=module'], { input: script, cwd, encoding: 'utf8', env: { ...process.env, ...env } });
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
 }
 
-function guard(dependencies: string, hasToken: boolean): Result {
-  return runScript(heredoc(step('Check private dependencies')), {
-    CI_PRIVATE_DEPENDENCIES: dependencies,
-    CI_HAS_TOKEN: String(hasToken),
-    GITHUB_REPOSITORY_OWNER: OWNER,
+interface Fixture {
+  root: string;
+  workspace: string;
+  temp: string;
+  sha: string;
+  /** Environment of the workflow's own variables plus a git configuration that maps the library's GitHub URL to a bare repository. */
+  env: Record<string, string>;
+}
+
+/** A scratch directory with a bare repository standing for https://github.com/example-org/library; removed when the test ends. */
+function fixture(t: TestContext): Fixture {
+  const root = mkdtempSync(join(tmpdir(), 'node-ci-deps-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bare = join(root, 'bare.git');
+  const config = join(root, 'gitconfig');
+  writeFileSync(config, [
+    '[user]', '\tname = Fixture', '\temail = fixture@example.invalid',
+    '[commit]', '\tgpgsign = false',
+    '[init]', '\tdefaultBranch = main',
+    `[url "${pathToFileURL(bare).href}"]`, `\tinsteadOf = https://github.com/${OWNER}/library`, '',
+  ].join('\n'));
+  const env = { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd: string, args: string[]): string => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const source = join(root, 'source');
+  mkdirSync(source);
+  git(source, ['init', '-q']);
+  writeFileSync(join(source, 'index.txt'), 'library\n');
+  git(source, ['add', '.']);
+  git(source, ['commit', '-q', '-m', 'library']);
+  const sha = git(source, ['rev-parse', 'HEAD']);
+  git(root, ['clone', '-q', '--bare', source, bare]);
+  git(bare, ['config', 'uploadpack.allowAnySHA1InWant', 'true']);
+  const workspace = join(root, 'workspace');
+  const temp = join(root, 'runner-temp');
+  mkdirSync(workspace);
+  mkdirSync(temp);
+  return { root, workspace, temp, sha, env: { ...env, GITHUB_REPOSITORY_OWNER: OWNER, GITHUB_WORKSPACE: workspace, RUNNER_TEMP: temp } };
+}
+
+function manifest(f: Fixture): string {
+  return join(f.temp, 'private-dependencies.paths');
+}
+
+function checkout(f: Fixture, dependencies: string, token: string = FAKE_TOKEN): Result {
+  return runScript(heredoc(step(CHECKOUT)), f.root, { ...f.env, CI_PRIVATE_DEPENDENCIES: dependencies, CI_CHECKOUT_TOKEN: token });
+}
+
+function entry(sha: string, path: string, repository = `${OWNER}/library`): { repository: string; ref: string; path: string } {
+  return { repository, ref: sha, path };
+}
+
+function list(...entries: { repository: string; ref: string; path: string }[]): string {
+  return JSON.stringify(entries);
+}
+
+function localExtraHeader(directory: string, env: Record<string, string>): { status: number | null; stdout: string } {
+  const r = spawnSync('git', ['config', '--local', '--get-regexp', 'extraheader'], { cwd: directory, encoding: 'utf8', env: { ...process.env, ...env } });
+  return { status: r.status, stdout: r.stdout };
+}
+
+function filesUnder(directory: string): string[] {
+  return readdirSync(directory, { recursive: true, encoding: 'utf8' }).map((p) => join(directory, p)).filter((p) => statSync(p).isFile());
+}
+
+/** Files under a checkout's .git that hold the fake token or its base64 header. */
+function filesHoldingCredential(directory: string): string[] {
+  return filesUnder(join(directory, '.git')).filter((file) => {
+    const content = readFileSync(file, 'latin1');
+    return content.includes(FAKE_TOKEN) || content.includes(FAKE_HEADER);
   });
 }
 
-function entry(path: string): string {
-  return JSON.stringify([{ repository: `${OWNER}/library`, ref: SHA, path }]);
+/** The origin URL as stored in the checkout's .git/config, without the fixture's insteadOf rewriting. */
+function originUrl(f: Fixture, directory: string): string {
+  const env = { ...process.env, ...f.env, GIT_CONFIG_GLOBAL: join(f.root, 'none') };
+  return spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: directory, encoding: 'utf8', env }).stdout.trim();
 }
 
-test('only the checkout steps receive the token; the check step gets a boolean', () => {
-  const referencing = steps().filter((s) => JSON.stringify(s).includes(TOKEN_REF)).map((s) => String(s['name']));
-  assert.deepEqual(referencing, ['Check private dependencies', ...[1, 2, 3, 4].map((n) => `Check out private dependency ${n}`)]);
-  const check = step('Check private dependencies');
-  const env = check['env'];
-  assert.ok(isMap(env));
-  assert.deepEqual(Object.keys(env).sort(), ['CI_HAS_TOKEN', 'CI_PRIVATE_DEPENDENCIES']);
-  assert.equal(field(env, 'CI_HAS_TOKEN'), `\${{ ${TOKEN_REF} != '' && !startsWith(${TOKEN_REF}, 'NOT_CONFIGURED') }}`);
-  assert.ok(!field(check, 'run').includes('${{'), 'the check script interpolates an expression');
-  for (const n of [1, 2, 3, 4]) {
-    const checkout = step(`Check out private dependency ${n}`);
-    const w = checkout['with'];
-    assert.ok(isMap(w));
-    assert.equal(w['token'], `\${{ ${TOKEN_REF} }}`);
-    assert.equal(w['persist-credentials'], 'false');
-    assert.match(field(checkout, 'uses'), /^actions\/checkout@[0-9a-f]{40}\b/);
-  }
+test('the workflow has one dependency step and one removal step, and no checkout action for dependencies', () => {
+  const all = steps();
+  assert.deepEqual(all.filter((s) => /private dependenc/i.test(String(s['name']))).map((s) => s['name']), [CHECKOUT, REMOVE]);
+  assert.ok(!all.some((s) => /Check out private dependency/i.test(String(s['name']))), 'a numbered checkout step is left');
+  const checkouts = all.filter((s) => typeof s['uses'] === 'string' && String(s['uses']).startsWith('actions/checkout@'));
+  assert.equal(checkouts.length, 1, 'only the caller repository uses actions/checkout');
+  const w = checkouts[0]?.['with'];
+  assert.ok(isMap(w));
+  assert.deepEqual(Object.keys(w).sort(), ['path', 'persist-credentials']);
+  assert.ok(!WORKFLOW.includes('fromJSON(inputs.private-dependencies)'), 'a step still indexes the list by slot');
+});
+
+test('the token appears only in the env of the dependency step, which interpolates nothing into its script', () => {
+  const lines = WORKFLOW.split(/\r?\n/).filter((l) => !l.trim().startsWith('#') && l.includes('secrets.'));
+  assert.deepEqual(lines.map((l) => l.trim()), [`CI_CHECKOUT_TOKEN: \${{ ${TOKEN_REF} }}`]);
+  assert.deepEqual(steps().filter((s) => JSON.stringify(s).includes(TOKEN_REF)).map((s) => s['name']), [CHECKOUT]);
+  const checkoutStep = step(CHECKOUT);
+  assert.equal(checkoutStep['if'], "inputs.private-dependencies != '[]'");
+  assert.equal(checkoutStep['shell'], 'bash');
+  assert.deepEqual(Object.keys(envOf(checkoutStep)).sort(), ['CI_CHECKOUT_TOKEN', 'CI_PRIVATE_DEPENDENCIES']);
+  assert.equal(envOf(checkoutStep)['CI_PRIVATE_DEPENDENCIES'], '${{ inputs.private-dependencies }}');
+  assert.ok(!field(checkoutStep, 'run').includes('${{'), 'the dependency script interpolates an expression');
 });
 
 test('every action the workflow uses is pinned by a full commit SHA with a version comment', () => {
   const uses = steps().map((s) => s['uses']).filter((u): u is string => typeof u === 'string');
-  assert.ok(uses.length >= 6, `expected the 2 setup and 4 private checkout actions, found ${uses.length}`);
+  assert.equal(uses.length, 2, 'expected actions/checkout and actions/setup-node');
   for (const u of uses) assert.match(u, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, u);
   const lines = WORKFLOW.split(/\r?\n/).filter((l) => /^\s*(- )?uses:/.test(l));
   assert.equal(lines.length, uses.length);
   for (const line of lines) assert.match(line, /@[0-9a-f]{40} # v\d+\.\d+\.\d+$/, line);
 });
 
-test('check step: a valid list with a token passes; an empty list needs no token', () => {
-  assert.deepEqual(guard(entry('private-dependencies/library'), true), { code: 0, out: '' });
-  assert.deepEqual(guard(' [ ]\n', false), { code: 0, out: '' });
+test('the removal step never parses the list: it needs no env and holds no validation rule', () => {
+  const remove = step(REMOVE);
+  assert.equal(remove['if'], "always() && inputs.private-dependencies != '[]'");
+  assert.equal(remove['env'], undefined);
+  const run = field(remove, 'run');
+  assert.ok(!run.includes('${{'), 'the removal script interpolates an expression');
+  for (const forbidden of ['JSON.parse', 'CI_PRIVATE_DEPENDENCIES', 'segment', 'limit', '.git']) {
+    assert.ok(!run.includes(forbidden), `the removal script contains ${forbidden}`);
+  }
+  assert.match(run, /private-dependencies\.paths/);
 });
 
-test('check step: a missing or placeholder token fails with the fixed message', () => {
-  assert.deepEqual(guard(entry('private-dependencies/library'), false), { code: 1, out: `${MISSING_TOKEN}\n` });
+test('checkout step: an empty list needs no token and does nothing', (t) => {
+  const f = fixture(t);
+  assert.deepEqual(checkout(f, ' [ ]\n', ''), { code: 0, out: '' });
+  assert.equal(existsSync(manifest(f)), false);
 });
 
-test('check step: paths with ., .. or .git segments (any case) are rejected', () => {
-  const message = '::error::private-dependencies[0].path must be a relative path without ., .. or .git segments.\n';
-  for (const path of ['../library', 'a/./b', '/etc', 'a//b', '.git', 'library/.git/hooks', 'library/.GIT', 'a\\b']) {
-    assert.deepEqual(guard(entry(path), true), { code: 1, out: message }, path);
+test('checkout step: a missing or placeholder token fails with the fixed message and creates nothing', (t) => {
+  const f = fixture(t);
+  for (const token of ['', 'NOT_CONFIGURED', 'not_configured_yet']) {
+    assert.deepEqual(checkout(f, list(entry(f.sha, 'private-dependencies/library')), token), { code: 1, out: `${MISSING_TOKEN}\n` }, token);
+  }
+  assert.equal(existsSync(manifest(f)), false);
+  assert.deepEqual(readdirSync(f.workspace), []);
+});
+
+test('checkout step: malformed lists, wrong owners, unpinned refs and unsafe paths fail before anything is created', (t) => {
+  const f = fixture(t);
+  const good = entry(f.sha, 'private-dependencies/library');
+  const cases: [string, string, string][] = [
+    ['not json', '::error::private-dependencies is not valid JSON.', 'not json'],
+    ['not an array', '::error::private-dependencies must be a JSON array.', '{}'],
+    ['extra key', '::error::private-dependencies[1] must have exactly repository, ref and path.', JSON.stringify([good, { ...good, token: 'x' }])],
+    ['missing key', '::error::private-dependencies[1] must have exactly repository, ref and path.', JSON.stringify([good, { repository: good.repository, path: 'a' }])],
+    ['other owner', '::error::private-dependencies[1].repository must be <caller owner>/<name>.', list(good, entry(f.sha, 'a', 'someone-else/library'))],
+    ['branch ref', '::error::private-dependencies[1].ref must be a full 40-character commit SHA.', list(good, entry('main', 'a'))],
+    ['short sha', '::error::private-dependencies[1].ref must be a full 40-character commit SHA.', list(good, entry(f.sha.slice(0, 12), 'a'))],
+  ];
+  for (const [label, message, dependencies] of cases) assert.deepEqual(checkout(f, dependencies), { code: 1, out: `${message}\n` }, label);
+  const pathMessage = '::error::private-dependencies[1].path must be a relative path without ., .. or .git segments.\n';
+  for (const path of ['../library', 'a/./b', '/etc', 'a//b', '.git', 'library/.git/hooks', 'library/.GIT', 'a\\b', '']) {
+    assert.deepEqual(checkout(f, list(good, entry(f.sha, path))), { code: 1, out: pathMessage }, path);
+  }
+  assert.equal(existsSync(manifest(f)), false);
+  assert.deepEqual(readdirSync(f.workspace), []);
+});
+
+test('checkout step: any number of entries is fetched at its pinned commit, with no credential left behind', (t) => {
+  const f = fixture(t);
+  const paths = ['private-dependencies/a', 'private-dependencies/b', 'c', 'd/e', 'f', 'g'];
+  const r = checkout(f, list(...paths.map((p) => entry(f.sha, p))));
+  assert.deepEqual(r, { code: 0, out: `::add-mask::${FAKE_TOKEN}\n::add-mask::${FAKE_HEADER}\n` });
+  assert.deepEqual(readFileSync(manifest(f), 'utf8').split('\n'), [...paths, '']);
+  for (const p of paths) {
+    const directory = join(f.workspace, p);
+    assert.equal(readFileSync(join(directory, 'index.txt'), 'utf8'), 'library\n', p);
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: directory, encoding: 'utf8', env: { ...process.env, ...f.env } });
+    assert.equal(head.stdout.trim(), f.sha, p);
+    const detached = spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: directory, encoding: 'utf8', env: { ...process.env, ...f.env } });
+    assert.equal(detached.status, 1, `${p} is on a branch`);
+    assert.deepEqual(localExtraHeader(directory, f.env), { status: 1, stdout: '' }, p);
+    assert.deepEqual(filesHoldingCredential(directory), [], `${p} holds the credential`);
+    assert.equal(originUrl(f, directory), `https://github.com/${OWNER}/library`, p);
   }
 });
 
-test('check and cleanup scripts share the same entry limit, segment pattern and path rule', () => {
-  const shared = (script: string): string[] => {
-    const lines = script.split('\n').map((l) => l.trim());
-    const pick = (pattern: RegExp): string => {
-      const found = lines.map((l) => pattern.exec(l)?.[0]).find((m) => m !== undefined);
-      assert.ok(found !== undefined, `no match for ${pattern}`);
-      return found;
-    };
-    return [pick(/^const limit = .*;$/), pick(/^const segment = .*;$/), pick(/path\.split\('\/'\)\.every\(.*?\)\)/)];
+test('checkout step: a leftover repository at the path, with another origin, is replaced by the requested commit', (t) => {
+  const f = fixture(t);
+  const path = 'private-dependencies/library';
+  const leftover = join(f.workspace, path);
+  mkdirSync(leftover, { recursive: true });
+  const git = (args: string[]): void => {
+    const r = spawnSync('git', args, { cwd: leftover, encoding: 'utf8', env: { ...process.env, ...f.env } });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
   };
-  const check = shared(heredoc(step('Check private dependencies')));
-  assert.deepEqual(shared(heredoc(step('Remove private dependencies'))), check);
-  assert.equal(check[0], 'const limit = 4;');
-  assert.match(check[2], /\.git/);
+  git(['init', '-q']);
+  git(['remote', 'add', 'origin', 'https://github.com/example-org/elsewhere']);
+  writeFileSync(join(leftover, 'stale.txt'), 'left by a dead run\n');
+  const r = checkout(f, list(entry(f.sha, path)));
+  assert.deepEqual(r, { code: 0, out: `::add-mask::${FAKE_TOKEN}\n::add-mask::${FAKE_HEADER}\n` });
+  assert.equal(originUrl(f, leftover), `https://github.com/${OWNER}/library`);
+  assert.equal(existsSync(join(leftover, 'stale.txt')), false);
+  assert.equal(readFileSync(join(leftover, 'index.txt'), 'utf8'), 'library\n');
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: leftover, encoding: 'utf8', env: { ...process.env, ...f.env } });
+  assert.equal(head.stdout.trim(), f.sha);
+  assert.deepEqual(readFileSync(manifest(f), 'utf8').split('\n'), [path, '']);
 });
 
-test('cleanup step: runs always, reads only env, removes valid paths and skips missing and invalid ones', (t) => {
-  const cleanup = step('Remove private dependencies');
-  assert.equal(cleanup['if'], "always() && inputs.private-dependencies != '[]'");
-  assert.ok(!field(cleanup, 'run').includes('${{'), 'the cleanup script interpolates an expression');
-  const env = cleanup['env'];
-  assert.ok(isMap(env));
-  assert.deepEqual(Object.keys(env), ['CI_PRIVATE_DEPENDENCIES']);
+test('checkout step: the credential tests catch a variant that stores the header in .git/config', (t) => {
+  const f = fixture(t);
+  const original = heredoc(step(CHECKOUT));
+  const afterCheckout = "run(repository, ['checkout', '--detach', 'FETCH_HEAD'], directory);\n";
+  assert.ok(original.includes(afterCheckout), 'the substitution anchor is gone from the script');
+  const leaking = original.replace(
+    afterCheckout,
+    `${afterCheckout}            run(repository, ['config', 'http.extraheader', \`AUTHORIZATION: basic \${header}\`], directory);\n`,
+  );
+  assert.notEqual(leaking, original);
+  const r = runScript(leaking, f.root, { ...f.env, CI_PRIVATE_DEPENDENCIES: list(entry(f.sha, 'leaky')), CI_CHECKOUT_TOKEN: FAKE_TOKEN });
+  assert.deepEqual(r, {
+    code: 1,
+    out: `::add-mask::${FAKE_TOKEN}\n::add-mask::${FAKE_HEADER}\n::error::leaky kept an authorization header in its git configuration.\n`,
+  });
+  const directory = join(f.workspace, 'leaky');
+  assert.equal(localExtraHeader(directory, f.env).status, 0, 'the extraheader check does not see the leak');
+  assert.deepEqual(filesHoldingCredential(directory), [join(directory, '.git', 'config')], 'the file scan does not find the token');
+});
 
-  const root = mkdtempSync(join(tmpdir(), 'node-ci-cleanup-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const workspace = join(root, 'workspace');
-  mkdirSync(join(workspace, 'private-dependencies', 'library', 'src'), { recursive: true });
-  mkdirSync(join(root, 'outside'));
-  const list = JSON.stringify([
-    { repository: `${OWNER}/library`, ref: SHA, path: 'private-dependencies/library' },
-    { repository: `${OWNER}/absent`, ref: SHA, path: 'private-dependencies/absent' },
-    { repository: `${OWNER}/escape`, ref: SHA, path: '../outside' },
-  ]);
-  const r = runScript(heredoc(cleanup), { CI_PRIVATE_DEPENDENCIES: list, GITHUB_WORKSPACE: workspace });
-  assert.deepEqual(r, { code: 0, out: '' });
-  assert.equal(existsSync(join(workspace, 'private-dependencies', 'library')), false);
-  assert.equal(existsSync(join(root, 'outside')), true);
-  assert.deepEqual(runScript(heredoc(cleanup), { CI_PRIVATE_DEPENDENCIES: 'not json', GITHUB_WORKSPACE: workspace }), { code: 0, out: '' });
+test('checkout step: a failed fetch stops the loop, names no token, and the manifest still lists every directory created', (t) => {
+  const f = fixture(t);
+  const absent = 'b'.repeat(40);
+  const r = checkout(f, list(entry(f.sha, 'first'), entry(absent, 'second'), entry(f.sha, 'third')));
+  assert.equal(r.code, 1);
+  const lines = r.out.split('\n').filter((l) => l !== '');
+  assert.deepEqual(lines.slice(0, 2), [`::add-mask::${FAKE_TOKEN}`, `::add-mask::${FAKE_HEADER}`]);
+  assert.ok(lines.some((l) => l.startsWith('::error::') && l.includes(`${OWNER}/library`) && l.includes('fetch')), r.out);
+  assert.ok(!lines.slice(2).some((l) => l.includes(FAKE_TOKEN) || l.includes(FAKE_HEADER)), 'the failure output carries the credential');
+  assert.deepEqual(readFileSync(manifest(f), 'utf8').split('\n'), ['first', 'second', '']);
+  assert.equal(existsSync(join(f.workspace, 'second')), true);
+  assert.equal(existsSync(join(f.workspace, 'third')), false);
+  assert.deepEqual(localExtraHeader(join(f.workspace, 'second'), f.env), { status: 1, stdout: '' });
+});
+
+test('removal step: removes exactly the manifest directories under the workspace, then the manifest', (t) => {
+  const f = fixture(t);
+  const remove = heredoc(step(REMOVE));
+  const outside = join(f.root, 'outside');
+  mkdirSync(join(f.workspace, 'private-dependencies', 'library', 'src'), { recursive: true });
+  mkdirSync(join(f.workspace, 'private-dependencies', 'library-keep'));
+  mkdirSync(join(f.workspace, 'other'));
+  mkdirSync(join(f.workspace, 'nested', 'dep'), { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(manifest(f), [
+    'private-dependencies/library', '', 'absent/path', '../outside', outside, '.', 'nested/dep', '',
+  ].join('\r\n'));
+  assert.deepEqual(runScript(remove, f.root, f.env), { code: 0, out: '' });
+  assert.equal(existsSync(join(f.workspace, 'private-dependencies', 'library')), false);
+  assert.equal(existsSync(join(f.workspace, 'nested', 'dep')), false);
+  assert.equal(existsSync(join(f.workspace, 'private-dependencies', 'library-keep')), true, 'a sibling with the same prefix');
+  assert.equal(existsSync(join(f.workspace, 'nested')), true, 'only the listed directory, not its parent');
+  assert.equal(existsSync(join(f.workspace, 'other')), true);
+  assert.equal(existsSync(outside), true, 'a path outside the workspace');
+  assert.equal(existsSync(f.workspace), true, 'the workspace itself');
+  assert.equal(existsSync(manifest(f)), false);
+});
+
+test('removal step: a missing manifest removes nothing; the checkout and removal steps end with no directory left', (t) => {
+  const f = fixture(t);
+  const remove = heredoc(step(REMOVE));
+  mkdirSync(join(f.workspace, 'other'));
+  assert.deepEqual(runScript(remove, f.root, f.env), { code: 0, out: '' });
+  assert.equal(existsSync(join(f.workspace, 'other')), true);
+
+  const failed = checkout(f, list(entry(f.sha, 'first'), entry('c'.repeat(40), 'second')));
+  assert.equal(failed.code, 1);
+  assert.deepEqual(runScript(remove, f.root, f.env), { code: 0, out: '' });
+  assert.deepEqual(readdirSync(f.workspace), ['other']);
+  assert.equal(existsSync(manifest(f)), false);
 });
