@@ -1,6 +1,7 @@
 // Regression tests of the private dependency steps of .github/workflows/node-ci.yml: which step can see the checkout
 // token, the single checkout step (validation, git fetch, manifest) and the cleanup step that reads only the manifest.
 // The embedded node scripts run locally against a bare repository on disk; no network, no Actions.
+// Also the Verify step: its real run text executes with bash, for its CPU priority and its shell semantics.
 
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,6 +17,7 @@ const OWNER = 'example-org';
 const TOKEN_REF = 'secrets.checkout-token';
 const CHECKOUT = 'Check out private dependencies';
 const REMOVE = 'Remove private dependencies';
+const VERIFY = 'Verify';
 const FAKE_TOKEN = 'fake-token-for-tests-0123456789';
 const FAKE_HEADER = Buffer.from(`x-access-token:${FAKE_TOKEN}`).toString('base64');
 const MISSING_TOKEN = '::error::private-dependencies is set but the checkout-token secret is absent or a placeholder: '
@@ -148,6 +150,29 @@ function filesHoldingCredential(directory: string): string[] {
 function originUrl(f: Fixture, directory: string): string {
   const env = { ...process.env, ...f.env, GIT_CONFIG_GLOBAL: join(f.root, 'none') };
   return spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: directory, encoding: 'utf8', env }).stdout.trim();
+}
+
+/** Git Bash on Windows, found from git itself: a bare `bash` can be System32's, which is the WSL launcher. */
+function bashPath(): string {
+  if (process.platform !== 'win32') return 'bash';
+  const r = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, 'git --exec-path failed');
+  const bash = join(r.stdout.trim(), '..', '..', '..', 'bin', 'bash.exe');
+  assert.ok(existsSync(bash), `no Git Bash at ${bash}`);
+  return bash;
+}
+
+/** Runs the Verify step as GitHub runs a `shell: bash` step: its run text in a file, the caller's commands in CI_RUN. */
+function verify(t: TestContext, commands: string, env: Record<string, string> = {}): Result {
+  const s = step(VERIFY);
+  assert.equal(s['shell'], 'bash');
+  const root = mkdtempSync(join(tmpdir(), 'node-ci-verify-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'step.sh'), field(s, 'run'));
+  const r = spawnSync(bashPath(), ['--noprofile', '--norc', '-eo', 'pipefail', 'step.sh'], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, ...env, CI_RUN: commands },
+  });
+  return { code: r.status, out: `${r.stdout}${r.stderr}` };
 }
 
 test('the workflow has one dependency step and one removal step, and no checkout action for dependencies', () => {
@@ -399,4 +424,31 @@ test('removal step: a missing manifest removes nothing; the checkout and removal
   assert.deepEqual(runScript(remove, f.root, f.env), { code: 0, out: '' });
   assert.deepEqual(readdirSync(f.workspace), ['other']);
   assert.equal(existsSync(manifest(f)), false);
+});
+
+test('verify step: the commands and the processes they start run at low CPU priority', (t) => {
+  // execSync goes through cmd.exe on Windows and sh elsewhere, as npm scripts and test runners do.
+  const r = verify(t, `node -e 'console.log(os.getPriority()); child_process.execSync("node -p \\"os.getPriority()\\"", { stdio: "inherit" })'`);
+  assert.equal(r.code, 0, r.out);
+  const priorities = r.out.trim().split(/\r?\n/).map(Number);
+  assert.equal(priorities.length, 2, r.out);
+  for (const priority of priorities) assert.ok(priority >= 10, `priorities (child, grandchild): ${priorities.join(', ')}`);
+});
+
+test('verify step: the first failing command stops the rest and its exit code fails the step', (t) => {
+  assert.deepEqual(verify(t, 'echo first\n(exit 7)\necho unreachable\n'), { code: 7, out: 'first\n' });
+});
+
+test('verify step: a failure inside a pipeline fails the step', (t) => {
+  assert.deepEqual(verify(t, '(exit 3) | cat\necho unreachable\n'), { code: 3, out: '' });
+});
+
+test('verify step: the commands arrive through env only, with spaces, quotes and variables intact', (t) => {
+  assert.equal(envOf(step(VERIFY))['CI_RUN'], '${{ inputs.run }}');
+  assert.ok(!field(step(VERIFY), 'run').includes('${{'), 'the verify script interpolates an expression');
+  const commands = `local_value="two  words"\nprintf '<%s>\\n' "$local_value" 'a "double" quote' "it's $FROM_ENV"\n`;
+  assert.deepEqual(verify(t, commands, { FROM_ENV: `x  'y' "z" $HOME` }), {
+    code: 0,
+    out: `<two  words>\n<a "double" quote>\n<it's x  'y' "z" $HOME>\n`,
+  });
 });

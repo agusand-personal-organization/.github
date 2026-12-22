@@ -186,12 +186,16 @@ jobs:
         env:
           CI_INSTALL: ${{ inputs.install }}
         run: eval "$CI_INSTALL"
+      # Low CPU priority, inherited by every child process: a self-hosted runner may be a developer's PC, which must stay
+      # usable while tests take the free CPU. On a dedicated runner it changes nothing, so it is unconditional. The inner
+      # shell is the same bash ("$BASH", as a bare bash can be the WSL launcher on Windows) with the options GitHub gives
+      # shell: bash, so the first failing command still fails the step. Not renice: Git Bash does not have it.
       - name: Verify
         shell: bash
         working-directory: ${{ inputs.path }}
         env:
           CI_RUN: ${{ inputs.run }}
-        run: eval "$CI_RUN"
+        run: nice -n 10 "$BASH" --noprofile --norc -eo pipefail -c 'eval "$CI_RUN"'
       # Self-hosted runners keep the workspace: remove the dependency checkouts even when an earlier step failed.
       # It reads only the manifest the checkout step wrote, so the list and its rules live in that step alone; it removes
       # exactly the recorded directories, ignores any that resolve outside the workspace, then removes the manifest.
