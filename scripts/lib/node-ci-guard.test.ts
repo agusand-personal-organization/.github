@@ -5,10 +5,11 @@
 
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseYaml, type Yaml, type YamlMap } from './yaml.ts';
 
@@ -162,17 +163,36 @@ function bashPath(): string {
   return bash;
 }
 
-/** Runs the Verify step as GitHub runs a `shell: bash` step: its run text in a file, the caller's commands in CI_RUN. */
-function verify(t: TestContext, commands: string, env: Record<string, string> = {}): Result {
+/** The arguments GitHub gives bash for a `shell: bash` step whose run text is in step.sh. */
+const STEP_ARGS = ['--noprofile', '--norc', '-eo', 'pipefail', 'step.sh'];
+
+/** A scratch directory with the Verify step's run text in step.sh; removed when the test ends. */
+function verifyDirectory(t: TestContext): string {
   const s = step(VERIFY);
   assert.equal(s['shell'], 'bash');
   const root = mkdtempSync(join(tmpdir(), 'node-ci-verify-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'step.sh'), field(s, 'run'));
-  const r = spawnSync(bashPath(), ['--noprofile', '--norc', '-eo', 'pipefail', 'step.sh'], {
+  return root;
+}
+
+/** Runs the Verify step as GitHub does, with the caller's commands in CI_RUN. */
+function verify(t: TestContext, commands: string, env: Record<string, string> = {}): Result {
+  const root = verifyDirectory(t);
+  const r = spawnSync(bashPath(), STEP_ARGS, {
     cwd: root, encoding: 'utf8', env: { ...process.env, ...env, CI_RUN: commands },
   });
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
+}
+
+/** Signals a process group; signal 0 only asks. False when no process of the group is left. */
+function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    return process.kill(-pid, signal);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return false;
+    throw error;
+  }
 }
 
 test('the workflow has one dependency step and one removal step, and no checkout action for dependencies', () => {
@@ -451,4 +471,35 @@ test('verify step: the commands arrive through env only, with spaces, quotes and
     code: 0,
     out: `<two  words>\n<a "double" quote>\n<it's x  'y' "z" $HOME>\n`,
   });
+});
+
+test('verify step: a cancelled job starts no further command', {
+  skip: process.platform === 'win32' && 'POSIX signals and process groups',
+  timeout: 60_000,
+}, async (t) => {
+  const root = verifyDirectory(t);
+  // The slow command ends when the test creates release, not after a fixed time; its own limit outlasts the test's timeout.
+  const slow = "sh -c 'for i in $(seq 1200); do [ -e release ] && exit; sleep 0.1; done'";
+  // detached: the step leads its own process group, so the test can see and end everything it started.
+  const child = spawn(bashPath(), STEP_ARGS, {
+    cwd: root, detached: true, stdio: 'ignore', env: { ...process.env, CI_RUN: `touch started\n${slow}\ntouch second\n` },
+  });
+  const { pid } = child;
+  assert.ok(pid !== undefined, 'bash did not start');
+  t.after(() => { signalGroup(pid, 'SIGKILL'); });
+  const exited = (): boolean => child.exitCode !== null || child.signalCode !== null;
+  // Every wait is bounded by the test's timeout, which aborts t.signal.
+  const until = async (condition: () => boolean): Promise<void> => {
+    while (!condition()) await delay(20, undefined, { signal: t.signal });
+  };
+
+  await until(() => existsSync(join(root, 'started')) || exited());
+  assert.ok(!exited(), `the step ended before it was cancelled (exit ${child.exitCode}, signal ${child.signalCode})`);
+  // On a cancelled or timed out job the runner signals only the step's own process, not its group.
+  child.kill('SIGINT');
+  child.kill('SIGTERM');
+  await until(exited);
+  writeFileSync(join(root, 'release'), '');
+  await until(() => !signalGroup(pid, 0));
+  assert.equal(existsSync(join(root, 'second')), false, 'the command after the cancelled one ran');
 });

@@ -209,9 +209,9 @@ catch what CI would catch later, faster, and do not repeat CI.
 - **Self-hosted runners share the machine.** A runner may run on a developer's machine. A full local suite, another session's tests or
   several agents running at once compete with the runner's job and cause timeouts that look like test failures. Do not run a full local
   suite while that machine's runner has a job. When a CI failure is a timeout, check the machine's load and re-run the failed job before
-  changing code. The shared workflow runs the `run` commands at low CPU priority, which a caller gets when it moves its pinned commit
-  SHA; it does not limit memory or the number of test processes, and on WSL it only orders work inside WSL (the WSL limits live in the
-  host's `.wslconfig`).
+  changing code. The shared workflow runs the `run` commands at low CPU priority (a caller on `@main` gets it on its next run, one
+  that pins a commit SHA when it moves that SHA); it does not limit memory, the number of test processes or what WSL as a whole takes
+  from Windows (the WSL limits live in the host's `.wslconfig`).
 - **Verification plans say the same.** An agent-written verification plan (spec) states "focused tests, type check and diff check
   locally; full suite on CI", not "npm test".
 

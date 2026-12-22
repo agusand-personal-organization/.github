@@ -95,9 +95,9 @@ The defaults keep the workflow's behaviour for callers that do not set the new i
 steps receive empty values, which mean the action's or runner's default.
 
 The `run` commands and every process they start run at low CPU priority (`nice -n 10`), on every runner, so a self-hosted runner on a
-developer's machine leaves that machine usable. This does not limit memory or the number of test processes, and on WSL it only orders
-work inside WSL: the limits of WSL itself live in the host's `.wslconfig`. `setup` and `install` keep normal priority. A caller that
-pins this workflow by commit SHA gets it when it moves that SHA.
+developer's machine leaves that machine usable. This does not limit memory or the number of test processes, nor what WSL as a
+whole takes from Windows: the WSL limits live in the host's `.wslconfig`. `setup` and `install` keep normal priority. A caller on `@main`
+gets it on its next run; one that pins a commit SHA, when it moves that SHA.
 
 There is no runner input: `vars` in a called workflow resolves to the caller repository's variables, so the workflow reads
 `CI_RUNNERS` itself.
