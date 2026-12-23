@@ -123,7 +123,8 @@ on:
 (for example a stress run).
 
 The `push` trigger stays even when the pull request already ran the suite: with
-[`skip-verified-push`](../README.md#skip-a-verified-push) the shared workflow skips only the pushes whose content already passed on every image.
+[`skip-verified-push`](../README.md#skip-a-verified-push) the shared workflow skips only the pushes whose content already passed on every image. That input requires the `os` expression of
+[rule 1](#1-ci-runs-on-ubuntu-and-windows).
 
 #### Exception marker
 
@@ -218,7 +219,7 @@ batch:
 | What `develop` is | The branch where finished work waits for the next batch. Sessions open their pull requests to it; those run on Ubuntu only ([rule 1](#1-ci-runs-on-ubuntu-and-windows)). |
 | Who merges to it | Only the coordinator session. The other sessions leave their pull requests ready and do not merge. |
 | How a batch reaches `main` | Only through a pull request from `develop` to `main` whose full suite passed on Ubuntu and Windows. |
-| When it is merged | While `develop` is up to date with `main`: the suite then tested exactly the content that reaches `main`, and `skip-verified-push` does not repeat it. |
+| When it is merged | While `develop` is up to date with `main`: it must contain `main`'s latest commit before its pull request is merged. The suite then tested exactly the content that reaches `main`, and `skip-verified-push` does not repeat it; otherwise the push runs the suite again. |
 
 ## Local verification and CI
 

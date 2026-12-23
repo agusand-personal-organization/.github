@@ -16,14 +16,21 @@ const FAKE_TOKEN = 'fake-token-for-tests-0123456789';
 const PUSHED = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
 const TREE = 'c'.repeat(40);
+const BEFORE = 'f'.repeat(40);
 const GRANT = 'the calling job must grant contents: read, actions: read and pull-requests: read';
 
 const PULLS = `commits/${PUSHED}/pulls`;
 const PUSHED_COMMIT = `git/commits/${PUSHED}`;
 const HEAD_COMMIT = `git/commits/${HEAD}`;
+const COMPARE = `compare/${HEAD}...${BEFORE}`;
 const THIS_RUN = 'actions/runs/900';
 const RUNS = `actions/workflows/7/runs?event=pull_request&head_sha=${HEAD}&per_page=100`;
 const JOBS = 'actions/runs/801/jobs?per_page=100';
+
+/** A pull_request run of the head commit, successful unless replaced. */
+function run(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return { id: 801, run_number: 41, event: 'pull_request', head_sha: HEAD, status: 'completed', conclusion: 'success', ...over };
+}
 
 interface Answer { status?: number; body: unknown }
 type Api = Record<string, Answer>;
@@ -46,8 +53,9 @@ function api(over: Api = {}): Api {
     [PULLS]: { body: [pull()] },
     [PUSHED_COMMIT]: { body: { tree: { sha: TREE } } },
     [HEAD_COMMIT]: { body: { tree: { sha: TREE } } },
+    [COMPARE]: { body: { status: 'behind', ahead_by: 0 } },
     [THIS_RUN]: { body: { workflow_id: 7 } },
-    [RUNS]: { body: { workflow_runs: [{ id: 801, run_number: 41, status: 'completed', conclusion: 'success' }] } },
+    [RUNS]: { body: { workflow_runs: [run()] } },
     [JOBS]: { body: { jobs: [UBUNTU, WINDOWS] } },
     ...over,
   };
@@ -80,6 +88,7 @@ async function decide(t: TestContext, answers: Api, env: Record<string, string> 
       CI_OS: '["ubuntu-24.04","windows-2025"]',
       CI_NODE_VERSION: '24',
       CI_GITHUB_TOKEN: FAKE_TOKEN,
+      CI_BEFORE: BEFORE,
       GITHUB_API_URL: `http://127.0.0.1:${address.port}`,
       GITHUB_REPOSITORY: REPOSITORY,
       GITHUB_RUN_ID: '900',
@@ -154,6 +163,7 @@ test('the decision job runs no repository code, on the Linux runner, with values
   assert.ok(!field(s, 'run').includes('${{'), 'the decision script interpolates an expression');
   assert.deepEqual(envOf(s), {
     CI_OS: '${{ inputs.os }}', CI_NODE_VERSION: '${{ inputs.node-version }}', CI_GITHUB_TOKEN: '${{ github.token }}',
+    CI_BEFORE: '${{ github.event.before }}',
   });
   // The names the decision looks for are the names the suite gives its jobs.
   assert.equal(job('verify')['name'], 'Node ${{ inputs.node-version }} / ${{ matrix.os }}');
@@ -172,7 +182,6 @@ test('decision: a push that its pull request already verified on every image ski
 
 test('decision: each condition that does not hold runs the suite and logs why', async (t) => {
   const notMerge = `${PUSHED} is not the merge commit of a merged pull request`;
-  const run = (over: Record<string, unknown>): Record<string, unknown> => ({ id: 801, run_number: 41, status: 'completed', conclusion: 'success', ...over });
   const cases: [string, Api, string][] = [
     ['no pull request', { [PULLS]: { body: [] } }, notMerge],
     ['a commit of a pull request, not its merge', { [PULLS]: { body: [pull({ merge_commit_sha: 'd'.repeat(40) })] } }, notMerge],
@@ -180,7 +189,7 @@ test('decision: each condition that does not hold runs the suite and logs why', 
     ['another tree', { [HEAD_COMMIT]: { body: { tree: { sha: 'e'.repeat(40) } } } },
       'the pushed content differs from the head commit of pull request 12'],
     ['no run', { [RUNS]: { body: { workflow_runs: [] } } }, 'this workflow has no pull_request run for the head commit of pull request 12'],
-    ['the latest run failed, an earlier one passed', { [RUNS]: { body: { workflow_runs: [run({}), run({ id: 802, run_number: 42, conclusion: 'failure' })] } } },
+    ['the latest run failed, an earlier one passed', { [RUNS]: { body: { workflow_runs: [run(), run({ id: 802, run_number: 42, conclusion: 'failure' })] } } },
       'the latest pull_request run of the head commit, 802, ended with failure'],
     ['the latest run has not ended', { [RUNS]: { body: { workflow_runs: [run({ status: 'in_progress', conclusion: null })] } } },
       'the latest pull_request run of the head commit, 801, is in_progress'],
@@ -191,6 +200,40 @@ test('decision: each condition that does not hold runs the suite and logs why', 
       'run 801 has no successful job for windows-2025'],
   ];
   for (const [label, over, reason] of cases) assertRunsSuite(await decide(t, api(over)), reason, label);
+});
+
+test('decision: a change of main that was tested and then reverted before the merge runs the suite', async (t) => {
+  // main gained X, the pull request run passed on head + X, X was reverted on main, the pull request was merged. The pushed tree
+  // equals the head tree, but no run tested it: main's commit before the push (the revert) is not in the head commit.
+  const outdated = `the head commit of pull request 12 does not contain ${BEFORE}, the branch's commit before the push`;
+  assertRunsSuite(await decide(t, api({ [COMPARE]: { body: { status: 'diverged', ahead_by: 2 } } })), outdated, 'reverted');
+
+  const failed = 'the decision could not be made';
+  assertRunsSuite(await decide(t, api({ [COMPARE]: { status: 500, body: {} } })), `${failed} (GET ${COMPARE} answered HTTP 500)`, 'error');
+  assertRunsSuite(await decide(t, api({ [COMPARE]: { body: {} } })), `${failed} (GET ${COMPARE} has no ahead_by in the answer)`, 'no count');
+  for (const before of ['', '0'.repeat(40)]) {
+    assertRunsSuite(await decide(t, api(), { CI_BEFORE: before }), 'the push has no previous commit to compare with', `before "${before}"`);
+  }
+});
+
+test('decision: two jobs of the pull request run for the same image run the suite, whatever their state', async (t) => {
+  for (const conclusion of ['success', 'failure', 'skipped', null]) {
+    const jobs = [UBUNTU, WINDOWS, { name: 'other / Node 24 / windows-2025', conclusion }];
+    assertRunsSuite(await decide(t, api({ [JOBS]: { body: { jobs } } })),
+      'run 801 has 2 jobs named Node 24 / windows-2025, and only one can be this one', String(conclusion));
+  }
+});
+
+test('decision: a line break in a value cannot start a log line', async (t) => {
+  const d = await decide(t, api(), { CI_OS: JSON.stringify(['ubuntu-24.04', 'x\r\n::error::injected\ny']) });
+  assertRunsSuite(d, 'run 801 has no successful job for x ::error::injected y', 'line breaks');
+});
+
+test('decision: a run of another commit or event in the answer is not trusted', async (t) => {
+  for (const over of [{ head_sha: PUSHED }, { event: 'push' }]) {
+    assertRunsSuite(await decide(t, api({ [RUNS]: { body: { workflow_runs: [run(over)] } } })),
+      'the decision could not be made (run 801 is not a pull_request run of the head commit)', JSON.stringify(over));
+  }
 });
 
 test('decision: an API error, a missing permission or an unexpected answer runs the suite and logs why', async (t) => {

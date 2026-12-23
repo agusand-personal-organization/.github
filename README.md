@@ -118,6 +118,7 @@ jobs:
       pull-requests: read
     uses: agusand-personal-organization/.github/.github/workflows/node-ci.yml@main
     with:
+      os: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && '["ubuntu-24.04","windows-2025"]' || '["ubuntu-24.04"]' }}
       skip-verified-push: true
       run: npm test
 ```
@@ -125,11 +126,23 @@ jobs:
 On a `push`, a short job (`Verified push check`) decides first. It skips the suite only when all of these hold:
 
 - the pushed commit is the merge commit GitHub records for a merged pull request;
-- its Git tree equals the tree of that pull request's head commit;
+- that pull request's head commit contains the commit the branch had before the push, so the run tested the head's own content;
+- the pushed Git tree equals the tree of that head commit;
 - the latest `pull_request` run of the same workflow for that head commit succeeded;
 - that run has a successful job for every image in `os`, so a run on Ubuntu only does not count when `os` also has Windows.
 
-In any other case, an API error or a missing permission included, the suite runs and the job's log says why. Every other event runs the
+The caller has to keep two things true, because the decision job cannot see them:
+
+- `os` is the [expression by pull request base](docs/repository-standard.md#1-ci-runs-on-ubuntu-and-windows), as above. The base of the
+  tested run is not checked: with the same images for every base, a run made before a pull request was retargeted to `main` would count.
+  `check-standard` reports `skip-verified-push` without that expression as a deviation of rule 1.
+- The calling job runs the same commands, with the same inputs, on pull requests to `main` and on pushes. Only job names and results are compared.
+
+When two calling jobs of the same workflow produce the same `Node <version> / <image>` name, the suite runs, because one could vouch for the
+other. This cannot be detected when one of them was skipped on the pull request: GitHub then lists it by the calling job's name alone. Do not
+set the input in a workflow with two such jobs when one has an `if:` that can skip it on a pull request.
+
+When a condition does not hold, or on an API error or a missing permission, the suite runs and the job's log says why. Every other event runs the
 suite without this job, which then shows as skipped. A job of the caller that `needs` this one must not rely on the suite having run on the push.
 
 The permissions belong to the caller because a called workflow

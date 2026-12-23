@@ -59,7 +59,7 @@ on:
         type: number
         default: 1
       skip-verified-push:
-        description: 'Skip the suite on a push whose content the latest run of its merged pull request already passed on every os image. The caller must also grant actions: read and pull-requests: read; without them the suite runs.'
+        description: 'Skip the suite on a push whose content the latest run of its merged pull request already passed on every os image. os must give pull requests to other bases fewer images than main (repository standard, rule 1), and the calling job must run the same commands on both events. The caller must also grant actions: read and pull-requests: read; without them the suite runs.'
         type: boolean
         default: false
       private-dependencies:
@@ -97,11 +97,13 @@ jobs:
           CI_OS: ${{ inputs.os }}
           CI_NODE_VERSION: ${{ inputs.node-version }}
           CI_GITHUB_TOKEN: ${{ github.token }}
+          CI_BEFORE: ${{ github.event.before }}
         run: |
           node --input-type=module <<'NODE'
           import { appendFileSync } from 'node:fs';
           const {
-            CI_OS, CI_NODE_VERSION, CI_GITHUB_TOKEN, GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA, GITHUB_OUTPUT,
+            CI_OS, CI_NODE_VERSION, CI_GITHUB_TOKEN, CI_BEFORE,
+              GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA, GITHUB_OUTPUT,
           } = process.env;
           const get = async (path) => {
             const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}`, {
@@ -133,12 +135,22 @@ jobs:
             if (!pull) return suite(`${GITHUB_SHA} is not the merge commit of a merged pull request`);
             const name = `pull request ${pull.number}`;
             const head = pull.head.sha;
+            // Equal trees alone do not prove what the run tested: it tested head merged with the base of that moment, which may have
+            // had a change that was reverted since. With the branch's previous commit inside head, that merge was head itself.
+            if (!/^(?!0+$)[0-9a-f]{40}$/.test(CI_BEFORE)) return suite('the push has no previous commit to compare with');
+            const compare = `compare/${head}...${CI_BEFORE}`;
+            const { ahead_by: ahead } = await get(compare);
+            if (typeof ahead !== 'number') throw new Error(`GET ${compare} has no ahead_by in the answer`);
+            if (ahead !== 0) return suite(`the head commit of ${name} does not contain ${CI_BEFORE}, the branch's commit before the push`);
             if (await treeOf(GITHUB_SHA) !== await treeOf(head)) return suite(`the pushed content differs from the head commit of ${name}`);
 
             const { workflow_id: workflow } = await get(`actions/runs/${GITHUB_RUN_ID}`);
             const { workflow_runs: runs } = await get(`actions/workflows/${workflow}/runs?event=pull_request&head_sha=${head}&per_page=100`);
             const [latest] = runs.sort((a, b) => b.run_number - a.run_number);
             if (!latest) return suite(`this workflow has no pull_request run for the head commit of ${name}`);
+            if (latest.head_sha !== head || latest.event !== 'pull_request') {
+              throw new Error(`run ${latest.id} is not a pull_request run of the head commit`);
+            }
             if (latest.conclusion !== 'success') {
               const state = latest.conclusion ? `ended with ${latest.conclusion}` : `is ${latest.status}`;
               return suite(`the latest pull_request run of the head commit, ${latest.id}, ${state}`);
@@ -146,14 +158,20 @@ jobs:
 
             // The suite's job name, after the names of the calling jobs ("tests / Node 24 / ubuntu-24.04").
             const { jobs } = await get(`actions/runs/${latest.id}/jobs?per_page=100`);
-            const passed = (image) => jobs.some((job) => job.conclusion === 'success'
-              && ` / ${job.name}`.endsWith(` / Node ${CI_NODE_VERSION} / ${image}`));
-            const missing = images.filter((image) => !passed(image));
+            const missing = [];
+            for (const image of images) {
+              const suffix = `Node ${CI_NODE_VERSION} / ${image}`;
+              const named = jobs.filter((job) => ` / ${job.name}`.endsWith(` / ${suffix}`));
+              // Two calling jobs use this workflow: the API does not say which one this is, so neither vouches for the other.
+              if (named.length > 1) return suite(`run ${latest.id} has ${named.length} jobs named ${suffix}, and only one can be this one`);
+              if (named[0]?.conclusion !== 'success') missing.push(image);
+            }
             if (missing.length > 0) return suite(`run ${latest.id} has no successful job for ${missing.join(', ')}`);
             return { skip: true, message: `The suite is skipped: run ${latest.id} of ${name} passed on ${images.join(', ')} with the same content.` };
           };
           const { skip, message } = await decide().catch((error) => suite(`the decision could not be made (${error.message})`));
-          console.log(message);
+          // On one line, so no value in it can start a line with a workflow command.
+          console.log(message.replace(/[\r\n]+/g, ' '));
           appendFileSync(GITHUB_OUTPUT, `skip=${skip}\n`);
           NODE
   verify:
