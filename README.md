@@ -126,7 +126,9 @@ jobs:
 On a `push`, a short job (`Verified push check`) decides first. It skips the suite only when all of these hold:
 
 - the pushed commit is the merge commit GitHub records for a merged pull request;
-- that pull request's head commit contains the commit the branch had before the push, so the run tested the head's own content;
+- that pull request's head commit contains the commit the branch had before the push, so the run tested the head's own content (this does
+  not hold when `main` was force-pushed after the run: run the pull request again in that case, before merging it, with
+  a new run, for example by closing and reopening it; "Re-run jobs" tests the old merge commit again);
 - the pushed Git tree equals the tree of that head commit;
 - the latest `pull_request` run of the same workflow for that head commit succeeded;
 - that run has a successful job for every image in `os`, so a run on Ubuntu only does not count when `os` also has Windows.

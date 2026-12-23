@@ -220,6 +220,7 @@ batch:
 | Who merges to it | Only the coordinator session. The other sessions leave their pull requests ready and do not merge. |
 | How a batch reaches `main` | Only through a pull request from `develop` to `main` whose full suite passed on Ubuntu and Windows. |
 | When it is merged | While `develop` is up to date with `main`: it must contain `main`'s latest commit before its pull request is merged. The suite then tested exactly the content that reaches `main`, and `skip-verified-push` does not repeat it; otherwise the push runs the suite again. |
+| How it is merged | With a merge commit, not squashed or rebased, so `develop` can fast-forward to `main` afterwards. After any other merge, or when `develop` already has newer commits, merge `main` into `develop` before the next batch, or its push repeats the suite. |
 
 ## Local verification and CI
 
