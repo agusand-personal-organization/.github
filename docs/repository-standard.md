@@ -52,6 +52,15 @@ steps:
 `fail-fast: false` keeps the other system running when one fails, so one run shows both results. Pinned images (`ubuntu-24.04`,
 `windows-2025`) also comply.
 
+A caller of the shared workflow may leave Windows out of pull requests whose base is not `main` (see
+[`develop`](#integration-branch-develop)). `check-standard` accepts only this expression, with any image versions:
+
+```yaml
+with:
+  # Windows runs on everything except a pull request to a branch other than main.
+  os: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && '["ubuntu-24.04","windows-2025"]' || '["ubuntu-24.04"]' }}
+```
+
 ### 2. Runner selection with `CI_RUNNERS`
 
 ```yaml
@@ -112,6 +121,9 @@ on:
 
 `workflow_dispatch` and `schedule` may be added. A `push` trigger for other branches is allowed only in a separate, manual-purpose workflow
 (for example a stress run).
+
+The `push` trigger stays even when the pull request already ran the suite: with
+[`skip-verified-push`](../README.md#skip-a-verified-push) the shared workflow skips only the pushes whose content already passed on every image.
 
 #### Exception marker
 
@@ -196,15 +208,27 @@ const env = { ...process.env, HOME: home, USERPROFILE: home, GIT_CEILING_DIRECTO
 | Fixes are new commits | Review findings are answered with new commits; history the reviewer already read is not rewritten. |
 | Push once at the end when possible | Every push starts CI; one push per session saves runner time. |
 
+## Integration branch `develop`
+
+Guidance, not a numbered rule. A repository where several sessions work at once integrates them in batches, so the full suite runs once per
+batch:
+
+| Point | Detail |
+|-------|--------|
+| What `develop` is | The branch where finished work waits for the next batch. Sessions open their pull requests to it; those run on Ubuntu only ([rule 1](#1-ci-runs-on-ubuntu-and-windows)). |
+| Who merges to it | Only the coordinator session. The other sessions leave their pull requests ready and do not merge. |
+| How a batch reaches `main` | Only through a pull request from `develop` to `main` whose full suite passed on Ubuntu and Windows. |
+| When it is merged | While `develop` is up to date with `main`: the suite then tested exactly the content that reaches `main`, and `skip-verified-push` does not repeat it. |
+
 ## Local verification and CI
 
-Guidance, not a numbered rule: `check-standard` does not check it. CI already runs the full suite on Ubuntu and Windows; local runs
+Guidance, not a numbered rule: `check-standard` does not check it. CI already runs the full suite on Ubuntu and Windows before `main`; local runs
 catch what CI would catch later, faster, and do not repeat CI.
 
 | Where | What runs |
 |-------|-----------|
 | Locally, before pushing | The type check or build, `git diff --check`, and the test files of the areas the change touches. A failure shows there first and is fastest to diagnose. |
-| CI | The full test suite on Ubuntu and Windows. Run the full suite locally only to reproduce or diagnose a CI failure, or in a repository with no CI yet. |
+| CI | The full test suite on Ubuntu and Windows (Ubuntu only for pull requests to `develop`). Run the full suite locally only to reproduce or diagnose a CI failure, or in a repository with no CI yet. |
 
 - **Self-hosted runners share the machine.** A runner may run on a developer's machine. A full local suite, another session's tests or
   several agents running at once compete with the runner's job and cause timeouts that look like test failures. Do not run a full local
@@ -295,7 +319,7 @@ jobs:
 Copy into the pull request that adopts or changes the standard:
 
 ```markdown
-- [ ] 1. CI matrix runs on Ubuntu and Windows with Node 24 (`fail-fast: false`), through the shared workflow or the reference workflow.
+- [ ] 1. CI matrix runs on Ubuntu and Windows with Node 24 (`fail-fast: false`; Ubuntu only is allowed for pull requests to a base other than `main`), through the shared workflow or the reference workflow.
 - [ ] 2. `runs-on` uses `CI_RUNNERS` with self-hosted labels for each OS; the repository variable is set.
 - [ ] 3. `concurrency` group per workflow and pull request, cancelling only pull request runs; every other run uses `github.run_id`.
 - [ ] 4. Every job has `timeout-minutes` (30, or a comment justifying more).

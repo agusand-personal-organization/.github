@@ -46,6 +46,8 @@ const MARKER = /^# standard-exception:(.*)$/;
 const MARKER_SYNTAX = '"# standard-exception: <rule ids> -- <reason>"';
 export const STANDARD_GROUP = "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}";
 export const STANDARD_CANCEL = "${{ github.event_name == 'pull_request' }}";
+/** The os input that leaves Windows out only for a pull request whose base is not main, without whitespace; captures both image lists. */
+const OS_BY_BASE = /^\$\{\{\(github\.event_name!='pull_request'\|\|github\.base_ref=='main'\)&&'(\[[^']*\])'\|\|'(\[[^']*\])'\}\}$/;
 const NPM_DEFAULT_TEST = 'echo "Error: no test specified" && exit 1';
 const POSIX_PATTERNS: readonly RegExp[] = [
   /\$\{?[A-Za-z_]/, /\$\(/, /`/, /(^|[\s;&|])export\s/, /(^|[\s;&|])rm\s+-/, /(^|[\s;&|])mkdir\s+-p\b/, /(^|[\s;&|])cp\s+-/,
@@ -197,22 +199,41 @@ function checkNodeVersion(f: Findings, at: string, value: Yaml | undefined, matr
   if (!values.some((v) => /^24(\.|$|x)/.test(v))) f.add(1, `${at}: ${label} node-version is ${raw}, expected 24`);
 }
 
-function checkOsList(f: Findings, at: string, os: string[], label: string): void {
+function checkUbuntu(f: Findings, at: string, os: string[], label: string): void {
   if (!os.some((o) => o.startsWith('ubuntu-'))) f.add(1, `${at}: ${label} has no ubuntu-* image`);
+}
+
+function checkOsList(f: Findings, at: string, os: string[], label: string): void {
+  checkUbuntu(f, at, os, label);
   if (!os.some((o) => o.startsWith('windows-'))) f.add(1, `${at}: ${label} has no windows-* image`);
+}
+
+/** The images of a JSON array of strings; undefined for any other text. */
+function imageList(text: string | undefined): string[] | undefined {
+  if (text === undefined) return undefined;
+  try {
+    const list: unknown = JSON.parse(text);
+    return Array.isArray(list) && list.every((x): x is string => typeof x === 'string') ? list : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function checkSharedCaller(f: Findings, at: string, inputs: YamlMap): void {
   const os = inputs['os'];
   if (os !== undefined && os !== null) {
-    let list: unknown;
-    try {
-      list = JSON.parse(show(os));
-    } catch {
-      list = undefined;
+    const list = imageList(show(os));
+    const byBase = OS_BY_BASE.exec(norm(show(os)));
+    const forMain = imageList(byBase?.[1]);
+    const forOthers = imageList(byBase?.[2]);
+    if (list !== undefined) {
+      checkOsList(f, at, list, 'with.os');
+    } else if (forMain !== undefined && forOthers !== undefined) {
+      checkOsList(f, at, forMain, 'with.os for main');
+      checkUbuntu(f, at, forOthers, 'with.os for other bases');
+    } else {
+      f.add(1, `${at}: with.os is neither a JSON array of images nor the standard expression by pull request base`);
     }
-    if (Array.isArray(list) && list.every((x): x is string => typeof x === 'string')) checkOsList(f, at, list, 'with.os');
-    else f.add(1, `${at}: with.os is not a JSON array of images`);
   }
   if ('node-version' in inputs) checkNodeVersion(f, at, inputs['node-version'], undefined, 'with');
 }

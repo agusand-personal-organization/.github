@@ -109,6 +109,36 @@ test('rule 1 deviations name the job and the missing piece', () => {
     `${CI} jobs.verify: with.os has no windows-* image`);
 });
 
+/** A shared-workflow caller whose os input is chosen by an expression. */
+function withOs(expression: string): RepoInput {
+  return shared((y) => y.replace('    with:\n', `    with:\n      os: ${expression}\n`));
+}
+
+const BY_BASE = "(github.event_name != 'pull_request' || github.base_ref == 'main')";
+const BOTH = '["ubuntu-24.04","windows-2025"]';
+const UBUNTU_ONLY = '["ubuntu-24.04"]';
+
+test('rule 1 accepts Ubuntu only for pull requests whose base is not main, with skip-verified-push and its permissions', () => {
+  const input = withOs(`\${{ ${BY_BASE} && '${BOTH}' || '${UBUNTU_ONLY}' }}\n      skip-verified-push: true`);
+  const workflows = input.workflows.map((w) => ({ ...w, content: w.content.replace('  contents: read\n', '  contents: read\n  actions: read\n  pull-requests: read\n') }));
+  const report = evaluateRepo(ORG, { ...input, workflows });
+  assertOk(report, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(report.compliant, true);
+});
+
+test('rule 1 deviations: an os expression that can leave Windows or Ubuntu out where the standard needs it', () => {
+  const at = `${CI} jobs.verify: with.os`;
+  assertDeviation(withOs(`\${{ ${BY_BASE} && '${UBUNTU_ONLY}' || '${UBUNTU_ONLY}' }}`), 1, `${at} for main has no windows-* image`);
+  assertDeviation(withOs(`\${{ ${BY_BASE} && '${UBUNTU_ONLY}' || '${BOTH}' }}`), 1, `${at} for main has no windows-* image`);
+  assertDeviation(withOs(`\${{ ${BY_BASE} && '${BOTH}' || '["windows-2025"]' }}`), 1, `${at} for other bases has no ubuntu-* image`);
+  const other = `${at} is neither a JSON array of images nor the standard expression by pull request base`;
+  for (const condition of ["github.base_ref == 'main'", "(github.event_name != 'pull_request' || github.base_ref == 'release')", 'false']) {
+    assertDeviation(withOs(`\${{ ${condition} && '${BOTH}' || '${UBUNTU_ONLY}' }}`), 1, other);
+  }
+  assertDeviation(withOs(`\${{ ${BY_BASE} && '${BOTH}' || '${UBUNTU_ONLY}' || '${BOTH}' }}`), 1, other);
+  assertDeviation(withOs(`\${{ ${BY_BASE} && '[ubuntu]' || '${UBUNTU_ONLY}' }}`), 1, other);
+});
+
 test('rule 2 deviations: runs-on expression, labels and the repository variable', () => {
   assertDeviation(own((y) => y.replace(/runs-on: .*\n/, 'runs-on: ${{ matrix.os }}\n')), 2,
     `${CI} jobs.verify: runs-on does not use vars.CI_RUNNERS`);

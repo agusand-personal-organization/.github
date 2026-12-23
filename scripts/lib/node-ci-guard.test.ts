@@ -11,9 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { parseYaml, type Yaml, type YamlMap } from './yaml.ts';
+import { envOf, field, heredoc, isMap, mapAt, step, steps, WORKFLOW, workflow } from './node-ci-workflow.ts';
 
-const WORKFLOW = readFileSync(new URL('../../.github/workflows/node-ci.yml', import.meta.url), 'utf8');
 const OWNER = 'example-org';
 const TOKEN_REF = 'secrets.checkout-token';
 const CHECKOUT = 'Check out private dependencies';
@@ -23,46 +22,6 @@ const FAKE_TOKEN = 'fake-token-for-tests-0123456789';
 const FAKE_HEADER = Buffer.from(`x-access-token:${FAKE_TOKEN}`).toString('base64');
 const MISSING_TOKEN = '::error::private-dependencies is set but the checkout-token secret is absent or a placeholder: '
   + 'pass a Contents:read token for those repositories.';
-
-function isMap(v: Yaml | undefined): v is YamlMap {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function steps(): YamlMap[] {
-  const doc = parseYaml(WORKFLOW).value;
-  const jobs = isMap(doc) ? doc['jobs'] : undefined;
-  const verify = isMap(jobs) ? jobs['verify'] : undefined;
-  const list = isMap(verify) ? verify['steps'] : undefined;
-  assert.ok(Array.isArray(list), 'jobs.verify.steps is not a list');
-  return list.filter(isMap);
-}
-
-function step(name: string): YamlMap {
-  const found = steps().find((s) => s['name'] === name);
-  assert.ok(found, `no step named ${name}`);
-  return found;
-}
-
-function field(map: YamlMap, key: string): string {
-  const value = map[key];
-  assert.equal(typeof value, 'string', `${key} is not a string`);
-  return String(value);
-}
-
-function envOf(s: YamlMap): YamlMap {
-  const env = s['env'];
-  assert.ok(isMap(env), `${String(s['name'])} has no env`);
-  return env;
-}
-
-/** The node script of a step's `node --input-type=module <<'NODE'` heredoc. */
-function heredoc(s: YamlMap): string {
-  const run = field(s, 'run');
-  const start = run.indexOf("<<'NODE'\n");
-  const end = run.lastIndexOf('\nNODE');
-  assert.ok(start >= 0 && end > start, 'run has no NODE heredoc');
-  return run.slice(start + "<<'NODE'\n".length, end);
-}
 
 interface Result { code: number | null; out: string }
 
@@ -203,8 +162,18 @@ test('the workflow has one dependency step and one removal step, and no checkout
   assert.equal(checkouts.length, 1, 'only the caller repository uses actions/checkout');
   const w = checkouts[0]?.['with'];
   assert.ok(isMap(w));
-  assert.deepEqual(Object.keys(w).sort(), ['path', 'persist-credentials']);
+  assert.deepEqual(Object.keys(w).sort(), ['fetch-depth', 'path', 'persist-credentials']);
   assert.ok(!WORKFLOW.includes('fromJSON(inputs.private-dependencies)'), 'a step still indexes the list by slot');
+});
+
+test('fetch-depth defaults to 1, the action\'s own default, and reaches only the checkout of the caller repository', () => {
+  const inputs = mapAt(mapAt(mapAt(workflow(), 'on'), 'workflow_call'), 'inputs');
+  const { type, default: value } = mapAt(inputs, 'fetch-depth');
+  assert.deepEqual({ type, value }, { type: 'number', value: '1' });
+  const users = steps().filter((s) => JSON.stringify(s).includes('inputs.fetch-depth'));
+  assert.equal(users.length, 1);
+  assert.match(String(users[0]?.['uses']), /^actions\/checkout@/);
+  assert.equal(mapAt(users[0] ?? {}, 'with')['fetch-depth'], '${{ inputs.fetch-depth }}');
 });
 
 test('the token appears only in the env of the dependency step, which interpolates nothing into its script', () => {
@@ -220,8 +189,8 @@ test('the token appears only in the env of the dependency step, which interpolat
 });
 
 test('every action the workflow uses is pinned by a full commit SHA with a version comment', () => {
-  const uses = steps().map((s) => s['uses']).filter((u): u is string => typeof u === 'string');
-  assert.equal(uses.length, 2, 'expected actions/checkout and actions/setup-node');
+  const uses = [...steps('decide'), ...steps()].map((s) => s['uses']).filter((u): u is string => typeof u === 'string');
+  assert.deepEqual(uses.map((u) => u.split('@')[0]), ['actions/setup-node', 'actions/checkout', 'actions/setup-node']);
   for (const u of uses) assert.match(u, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, u);
   const lines = WORKFLOW.split(/\r?\n/).filter((l) => /^\s*(- )?uses:/.test(l));
   assert.equal(lines.length, uses.length);
